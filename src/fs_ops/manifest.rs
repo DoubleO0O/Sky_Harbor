@@ -1,5 +1,7 @@
 //! Stage files by opening non-following descriptors and checking every byte of
 //! each new regular file. A symlink is always transferred as link text.
+#[cfg(test)]
+mod published_tests;
 mod sync;
 
 use self::sync::FileSync;
@@ -43,6 +45,28 @@ struct Entry {
     copy: Stamp,
     is_dir: bool,
     hash: Option<[u8; 32]>,
+}
+
+/// Only the root is renamed at publication. From the first observation of
+/// its new name, even the root must keep its complete generation (ctime too).
+struct Published<'a> {
+    path: &'a Path,
+    root: Stamp,
+}
+
+impl Published<'_> {
+    fn checked_path(&self, entry: &Entry) -> Result<PathBuf, Failure> {
+        let path = resolve(self.path, &entry.relative);
+        let expected = if entry.relative.as_os_str().is_empty() {
+            self.root
+        } else {
+            entry.copy
+        };
+        if Stamp::read(&path)? != expected {
+            return Err(Failure::Changed);
+        }
+        Ok(path)
+    }
 }
 
 struct LinkGroup {
@@ -145,17 +169,22 @@ impl Manifest {
             .map(|e| (e.relative, (e.source, e.copy)))
             .collect()
     }
+    fn publication<'a>(&self, path: &'a Path) -> Result<Published<'a>, Failure> {
+        let root = Stamp::read(path)?;
+        // Entries are postorder. Only the root can acquire a new ctime here.
+        if !self
+            .entries
+            .last()
+            .is_some_and(|e| e.relative.as_os_str().is_empty() && e.copy.same_after_rename(root))
+        {
+            return Err(Failure::Changed);
+        }
+        Ok(Published { path, root })
+    }
     pub fn check_published(&self, destination: &Path) -> Result<(), Failure> {
+        let published = self.publication(destination)?;
         for entry in &self.entries {
-            let now = Stamp::read(resolve(destination, &entry.relative))?;
-            let valid = if entry.relative.as_os_str().is_empty() {
-                entry.copy.same_after_rename(now)
-            } else {
-                entry.copy == now
-            };
-            if !valid {
-                return Err(Failure::Changed);
-            }
+            published.checked_path(entry)?;
         }
         Ok(())
     }
@@ -187,19 +216,36 @@ impl Manifest {
         control: &Control,
     ) -> Result<(), Failure> {
         self.check_source(source, control)?;
+        let published = self.verify_move_target(destination, control)?;
+        self.retire_verified(source, &published, from, to, control)
+    }
+
+    fn verify_move_target<'a>(
+        &self,
+        destination: &'a Path,
+        control: &Control,
+    ) -> Result<Published<'a>, Failure> {
+        let published = self.publication(destination)?;
         for entry in &self.entries {
             control.check()?;
-            let target = resolve(destination, &entry.relative);
-            let stamp = Stamp::read(&target)?;
-            if !entry.copy.same_after_rename(stamp) {
-                return Err(Failure::Changed);
-            }
+            let target = published.checked_path(entry)?;
             if let Some(hash) = entry.hash
                 && sha256(&target, control)? != hash
             {
                 return Err(Failure::Verification);
             }
         }
+        Ok(published)
+    }
+
+    fn retire_verified(
+        &self,
+        source: &Path,
+        published: &Published<'_>,
+        from: &Parent,
+        to: &Parent,
+        control: &Control,
+    ) -> Result<(), Failure> {
         self.check_source(source, control)?;
         let holding = Stage::new(from, ".sky-harbor-retired-")?;
         let retired = holding.payload();
@@ -223,13 +269,10 @@ impl Manifest {
                 } else {
                     actual == entry.source
                 };
-                if !valid
-                    || !entry
-                        .copy
-                        .same_after_rename(Stamp::read(resolve(destination, &entry.relative))?)
-                {
+                if !valid {
                     return Err(Failure::Changed);
                 }
+                published.checked_path(entry)?;
             }
             to.verify()?;
             from.verify()?;
@@ -242,23 +285,23 @@ impl Manifest {
             from.sync()?;
             return Err(err);
         }
+        self.clear_retired(&holding, published)
+            .map_err(|_| recovery())
+    }
+
+    fn clear_retired(&self, holding: &Stage, published: &Published<'_>) -> Result<(), Failure> {
         // No interruptible work past this point. The stage owns only the
         // explicitly verified manifest. Unlisted entries can never be unlinked.
         let mut unlinked = HashSet::new();
         for entry in &self.entries {
-            let (_parent, origin) = holding
-                .pin_retired(&entry.relative)
-                .map_err(|_| recovery())?;
-            let target = resolve(destination, &entry.relative);
-            if !Stamp::read(&target).is_ok_and(|s| entry.copy.same_after_rename(s)) {
-                return Err(recovery());
-            }
-            let node = Stamp::read(&origin).map_err(|_| recovery())?;
+            let (_parent, origin) = holding.pin_retired(&entry.relative)?;
+            published.checked_path(entry)?;
+            let node = Stamp::read(&origin)?;
             if entry.is_dir {
                 if !entry.source.same_node(node) {
-                    return Err(recovery());
+                    return Err(Failure::Changed);
                 }
-                fs::remove_dir(&origin).map_err(|_| recovery())?;
+                fs::remove_dir(&origin)?;
             } else {
                 let key = (entry.source.device, entry.source.inode);
                 if !entry.source.same_after_rename(node)
@@ -266,9 +309,9 @@ impl Manifest {
                         && !entry.relative.as_os_str().is_empty()
                         && !unlinked.contains(&key))
                 {
-                    return Err(recovery());
+                    return Err(Failure::Changed);
                 }
-                fs::remove_file(&origin).map_err(|_| recovery())?;
+                fs::remove_file(&origin)?;
                 unlinked.insert(key);
             }
         }

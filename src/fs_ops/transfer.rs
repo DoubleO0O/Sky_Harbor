@@ -80,6 +80,21 @@ fn partial(destination: &Path, recovery: Option<PathBuf>, reason: impl ToString)
     }
 }
 
+fn interrupted_move(destination: &Path, backup: Option<PathBuf>, cause: Failure) -> Failure {
+    match cause {
+        Failure::Recovery { path } => {
+            let mut message = String::from("源已转入恢复目录，需要核对");
+            if let Some(previous) = backup {
+                message.push_str("\n    原目标备份 ");
+                message.push_str(&crate::path_text::display_name(previous.as_os_str()));
+            }
+            partial(destination, Some(path), message)
+        }
+        Failure::Cancelled => partial(destination, backup, "已停止移动，源文件仍在原位置"),
+        error => partial(destination, backup, error),
+    }
+}
+
 impl Transfer {
     pub fn new(
         source: impl Into<PathBuf>,
@@ -236,12 +251,7 @@ impl Transfer {
         if move_item {
             manifest
                 .retire(&source, &path, &from, &to, control)
-                .map_err(|err| match err {
-                    Failure::Recovery { path: recovery } => {
-                        partial(&public, Some(recovery), "源已转入恢复目录，需要核对")
-                    }
-                    _ => partial(&public, backup.clone(), err),
-                })?;
+                .map_err(|err| interrupted_move(&public, backup.clone(), err))?;
             from.sync()
                 .map_err(|e| partial(&public, backup.clone(), e))?;
         } else {
@@ -326,4 +336,47 @@ fn exchange_confirmed(
         .sync()
         .map_err(|e| partial(public, Some(backup.clone()), e))?;
     Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_after_publication_does_not_claim_the_target_is_absent() {
+        let target = Path::new("visible");
+        let backup = PathBuf::from("previous");
+        let Failure::Published {
+            destination,
+            recovery,
+            reason,
+        } = interrupted_move(target, Some(backup.clone()), Failure::Cancelled)
+        else {
+            panic!("missing published status");
+        };
+        assert_eq!(destination, target);
+        assert_eq!(recovery, Some(backup));
+        assert!(reason.contains("源文件仍在原位置"));
+        assert!(!reason.contains("未发布"));
+    }
+
+    #[test]
+    fn cleanup_report_preserves_both_recovery_locations() {
+        let saved = PathBuf::from("retired/payload");
+        let Failure::Published {
+            recovery, reason, ..
+        } = interrupted_move(
+            Path::new("visible"),
+            Some(PathBuf::from("old\nname/previous")),
+            Failure::Recovery {
+                path: saved.clone(),
+            },
+        )
+        else {
+            panic!("missing published status");
+        };
+        assert_eq!(recovery, Some(saved));
+        assert!(reason.contains(r"old\nname/previous"));
+        assert!(!reason.contains("old\nname/previous"));
+    }
 }
