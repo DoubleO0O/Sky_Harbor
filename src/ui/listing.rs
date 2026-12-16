@@ -504,7 +504,7 @@ impl Desktop {
             _ if searching => "没有找到匹配项",
             _ => "文件夹是空的",
         };
-        gio::spawn_blocking(move || {
+        self.reader.schedule(move || {
             let result = read(tab, catalog, trash, &task, &tx);
             let _ = tx.send(ResultPart::Done(result));
         });

@@ -11,6 +11,7 @@ mod listing;
 mod mirror;
 mod pane;
 mod panels;
+mod reader;
 mod renderer;
 mod session;
 mod thumbnails;
@@ -57,6 +58,7 @@ enum Mode {
 
 struct Desktop {
     weak: Weak<Self>,
+    reader: reader::Reader,
     renderer: renderer::Renderer,
     app: gtk::Application,
     browser: RefCell<Browser>,
@@ -100,6 +102,7 @@ pub fn run() -> glib::ExitCode {
         .build();
     let desktop = Rc::new_cyclic(|weak| Desktop {
         weak: weak.clone(),
+        reader: reader::Reader::default(),
         renderer,
         app: app.clone(),
         browser: RefCell::default(),
