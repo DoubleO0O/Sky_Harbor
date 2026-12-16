@@ -11,12 +11,55 @@ use sky_harbor::{
     fs_ops::{DirectoryId, Operation, Stamp},
     navigation::Target,
 };
-use std::{collections::BTreeSet, ffi::OsStr, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell, collections::BTreeSet, ffi::OsStr, path::PathBuf, rc::Rc, time::Duration,
+};
 
 const COPIED: &str = "x-special/gnome-copied-files";
 const URIS: &str = "text/uri-list";
 const MAX_ITEMS: usize = 20_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+// GtkDragSource measures distance relative to its widget. A sorted insertion
+// can move that widget past the drag threshold under a stationary pointer.
+// Require motion on the original surface *and* the original model object.
+struct DragOrigin {
+    event: gdk::Event,
+    item: glib::Object,
+}
+
+fn crossed_threshold((x, y): (f64, f64), (u, v): (f64, f64), threshold: i32) -> bool {
+    let (dx, dy) = ((u - x).abs(), (v - y).abs());
+    threshold >= 0 && dx.is_finite() && dy.is_finite() && dx.max(dy) > f64::from(threshold)
+}
+
+impl DragOrigin {
+    fn moved(&self, source: &gtk::DragSource) -> Option<()> {
+        use gdk::EventType::{ButtonPress, MotionNotify, TouchBegin, TouchUpdate};
+        let current = source.current_event()?;
+        if !matches!(
+            (self.event.event_type(), current.event_type()),
+            (ButtonPress, MotionNotify) | (TouchBegin, TouchUpdate)
+        ) || self.event.surface()? != current.surface()?
+            || self.event.device()? != current.device()?
+        {
+            return None;
+        }
+        crossed_threshold(
+            self.event.position()?,
+            current.position()?,
+            source.widget()?.settings().gtk_dnd_drag_threshold(),
+        )
+        .then_some(())
+    }
+}
+
+// Internal drags carry the same source stamps as a clipboard copy, including
+// when the target is a folder row. Only an external offer starts with URIs.
+enum Incoming {
+    Local(Vec<FileRow>),
+    Paths(Vec<PathBuf>),
+}
 
 pub(super) struct Offer {
     content: ContentProvider,
@@ -187,21 +230,27 @@ impl Desktop {
             let result = glib::future_with_timeout(Duration::from_secs(4), read(&clipboard)).await;
             let Some(d) = weak.upgrade() else { return };
             match result {
-                Ok(Some((op, paths))) => d.receive_paths(dest, paths, op, copy_labels, None),
+                Ok(Some((op, paths))) => {
+                    d.receive(dest, Incoming::Paths(paths), op, copy_labels, None)
+                }
                 _ => d.alert(id, "剪贴板中没有可用的本地文件，或读取已超时"),
             }
         });
     }
-    fn receive_paths(
+    fn receive(
         &self,
         mut dest: Folder,
-        paths: Vec<PathBuf>,
+        incoming: Incoming,
         op: Operation,
         copy_labels: bool,
         child: Option<(PathBuf, Stamp)>,
     ) {
         let id = dest.target.window;
-        if paths.is_empty() || paths.len() > MAX_ITEMS {
+        let count = match &incoming {
+            Incoming::Local(rows) => rows.len(),
+            Incoming::Paths(paths) => paths.len(),
+        };
+        if count == 0 || count > MAX_ITEMS {
             self.alert(id, "文件选择过大或为空");
             return;
         }
@@ -209,16 +258,21 @@ impl Desktop {
         let trash = self.trash.root().to_path_buf();
         self.worker(
             move || {
-                let lookup = catalog.lookup();
-                let mut rows = vec![];
                 dest.id.verify(&dest.path).map_err(|e| e.to_string())?;
                 if let Some((path, stamp)) = child {
+                    let id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
                     if Stamp::read(&path).ok() != Some(stamp) {
                         return Err("拖放目标已变化".to_owned());
                     }
-                    dest.id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
+                    dest.id = id;
                     dest.path = path;
                 }
+                let paths = match incoming {
+                    Incoming::Local(rows) => return Ok((dest, rows)),
+                    Incoming::Paths(paths) => paths,
+                };
+                let lookup = catalog.lookup();
+                let mut rows = vec![];
                 for p in paths {
                     let Some(leaf) = p.file_name() else {
                         return Err("只接受本地文件和文件夹".to_owned());
@@ -304,20 +358,50 @@ impl Desktop {
     pub(super) fn drag_item(&self, anchor: &gtk::Box, item: &gtk::ListItem, t: Target) {
         let source = gtk::DragSource::new();
         source.set_actions(gdk::DragAction::COPY);
+        let origin = Rc::new(RefCell::new(None));
+        let start = origin.clone();
+        let row = item.downgrade();
+        source.connect_begin(move |gesture, _| {
+            let event = gesture.current_event();
+            let object = row.upgrade().and_then(|row| row.item());
+            start.replace(
+                event
+                    .zip(object)
+                    .map(|(event, item)| DragOrigin { event, item }),
+            );
+        });
+        let end = origin.clone();
+        source.connect_end(move |_, _| {
+            end.take();
+        });
+        let cancel = origin.clone();
+        source.connect_cancel(move |_, _| {
+            cancel.take();
+        });
         let weak = self.weak.clone();
         let row = item.downgrade();
-        source.connect_prepare(move |_, _, _| {
+        source.connect_prepare(move |source, _, _| {
             let app = weak.upgrade()?;
             let li = row.upgrade()?;
             let p = app.pane_ui(t.window, t.pane)?;
             let sel = p.selection.borrow().clone()?;
-            if li.position() >= sel.n_items() {
-                return None;
+            {
+                let start = origin.borrow();
+                let press = start.as_ref()?;
+                press.moved(source)?;
+                if li.item()? != press.item || sel.item(li.position())? != press.item {
+                    return None;
+                }
             }
             if !sel.is_selected(li.position()) {
                 sel.select_item(li.position(), true);
             }
             let offer = Offer::new(super::listing::selected(&sel), Operation::Copy)?;
+            // Claim only a real file drag. Otherwise the view's rubberband can
+            // intercept the drop over a folder and route it to the parent.
+            if !source.set_state(gtk::EventSequenceState::Claimed) {
+                return None;
+            }
             let content = offer.content.clone();
             app.drag.replace(Some(offer));
             Some(content)
@@ -337,7 +421,7 @@ impl Desktop {
         id: Id,
         n: usize,
         row: Option<glib::WeakRef<gtk::ListItem>>,
-    ) {
+    ) -> gtk::DropTarget {
         let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let weak = self.weak.clone();
         target.connect_drop(move |target, value, _, _| {
@@ -347,42 +431,52 @@ impl Desktop {
             let Some(dest) = app.folder_at(id, n) else {
                 return false;
             };
-            let folder = row
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .and_then(|i| i.item())
-                .and_downcast::<glib::BoxedAnyObject>()
-                .and_then(|obj| {
-                    let r = obj.borrow::<FileRow>();
-                    (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.stamp))
-                });
-            if folder.is_none()
-                && let Some(drag) = target.current_drop().and_then(|d| d.drag())
-                && let Some(offer) = app
+            let folder = if let Some(row) = &row {
+                let Some(obj) = row
+                    .upgrade()
+                    .and_then(|i| i.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    app.alert(id, "拖放目标已变化");
+                    return false;
+                };
+                let r = obj.borrow::<FileRow>();
+                (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.stamp))
+            } else {
+                None
+            };
+            let incoming = if let Some(drag) = target.current_drop().and_then(|d| d.drag()) {
+                let Some(rows) = app
                     .drag
                     .borrow()
                     .as_ref()
                     .filter(|o| o.content == drag.content())
-            {
-                app.send_files(offer.rows.clone(), dest, Operation::Copy, false);
-                return true;
-            }
-            let Some(paths) = files
-                .files()
-                .into_iter()
-                .map(|f| f.path())
-                .collect::<Option<Vec<_>>>()
-            else {
-                app.alert(id, "仅接受本地文件");
-                return false;
+                    .map(|o| o.rows.clone())
+                else {
+                    app.alert(id, "拖放来源已变化");
+                    return false;
+                };
+                Incoming::Local(rows)
+            } else {
+                let Some(paths) = files
+                    .files()
+                    .into_iter()
+                    .map(|f| f.path())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    app.alert(id, "仅接受本地文件");
+                    return false;
+                };
+                if paths.is_empty() || paths.len() > MAX_ITEMS {
+                    return false;
+                }
+                Incoming::Paths(paths)
             };
-            if paths.is_empty() || paths.len() > MAX_ITEMS {
-                return false;
-            }
-            app.receive_paths(dest, paths, Operation::Copy, false, folder);
+            app.receive(dest, incoming, Operation::Copy, false, folder);
             true
         });
-        anchor.add_controller(target);
+        anchor.add_controller(target.clone());
+        target
     }
 }
 
@@ -390,6 +484,18 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+    #[test]
+    fn a_moving_row_or_small_pointer_jitter_cannot_start_a_file_drag() {
+        let origin = (316.25, 210.5);
+        for point in [origin, (317.25, 210.5), (324.25, 202.5)] {
+            assert!(!crossed_threshold(origin, point, 8));
+        }
+        assert!(crossed_threshold(origin, (324.5, 210.5), 8));
+        assert!(crossed_threshold(origin, (316.25, 201.5), 8));
+        assert!(!crossed_threshold(origin, (f64::NAN, 100.0), 8));
+        assert!(!crossed_threshold(origin, (500.0, f64::INFINITY), 8));
+    }
+
     #[test]
     fn clipboard_rejects_network_urls_root_and_ambiguous_commands() {
         for input in [

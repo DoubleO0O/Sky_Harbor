@@ -519,7 +519,7 @@ impl Desktop {
                 return glib::ControlFlow::Break;
             }
             // Keep the pressed row still until GTK has finished the gesture.
-            if started && p.press.is_active() {
+            if started && p.holding_row() {
                 return glib::ControlFlow::Continue;
             }
             let start = Instant::now();

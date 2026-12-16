@@ -22,7 +22,8 @@ pub(super) struct PaneUi {
     pub location: gtk::Entry,
     pub search: gtk::SearchEntry,
     pub body: gtk::Box,
-    pub press: gtk::GestureClick,
+    press: gtk::GestureClick,
+    file_drop: gtk::DropTarget,
     pub pending_row: Rc<Cell<Option<glib::WeakRef<gtk::Widget>>>>,
     pub status: gtk::Label,
     pub selection: RefCell<Option<gtk::MultiSelection>>,
@@ -35,6 +36,12 @@ pub(super) struct PaneUi {
     pub view: RefCell<Option<gtk::Widget>>,
 }
 impl PaneUi {
+    // A drag can outlive the click gesture and come from another window.
+    // Keep the visible drop destination stable through both phases.
+    pub fn holding_row(&self) -> bool {
+        self.press.is_active() || self.file_drop.current_drop().is_some()
+    }
+
     pub fn editing_location(&self) -> bool {
         self.location.has_focus()
             || self
@@ -235,7 +242,7 @@ impl Desktop {
         let body = column(0);
         body.set_focusable(true);
         let pending_row = handle_stale_hit(&body);
-        self.drop_area(&body, id, n, None);
+        let file_drop = self.drop_area(&body, id, n, None);
         body.set_vexpand(true);
         root.append(&body);
         let footer = row(7);
@@ -275,6 +282,7 @@ impl Desktop {
             search,
             body,
             press,
+            file_drop,
             pending_row,
             status,
             busy,

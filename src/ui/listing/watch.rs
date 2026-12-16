@@ -54,6 +54,33 @@ struct Changes {
 }
 
 impl Changes {
+    fn record(&mut self, name: OsString) {
+        if self.all {
+            return;
+        }
+        self.names.insert(name);
+        if self.names.len() > 512 {
+            self.names.clear();
+            self.all = true;
+        }
+    }
+
+    // A press can begin while metadata is being read. Merge those names
+    // back into the next batch and read them afresh after release.
+    fn defer(&mut self, update: Update) {
+        match update {
+            Update::Gone => self.lost = true,
+            Update::Rescan => self.all = true,
+            Update::Partial(rows) => {
+                for path in rows.into_keys() {
+                    if let Some(name) = path.file_name() {
+                        self.record(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     // Consume one kernel buffer per dispatch so a continuously busy directory
     // cannot starve GTK. The descriptor remains readable if more follow.
     fn drain(&mut self, fd: &OwnedFd, hidden: bool) {
@@ -74,11 +101,7 @@ impl Changes {
                     {
                         let bytes = name.to_bytes();
                         if hidden || !bytes.starts_with(b".") {
-                            self.names.insert(OsString::from_vec(bytes.to_vec()));
-                            if self.names.len() > 512 {
-                                self.names.clear();
-                                self.all = true;
-                            }
+                            self.record(OsString::from_vec(bytes.to_vec()));
                         }
                     }
                 }
@@ -170,7 +193,10 @@ impl Live {
                         if p.serial.get() != live.generation {
                             return ControlFlow::Break;
                         }
-                        if d.queue.borrow().busy() || p.busy.is_spinning() {
+                        if d.queue.borrow().busy()
+                            || p.busy.is_spinning()
+                            || (p.holding_row() && !pending.borrow().lost)
+                        {
                             return ControlFlow::Continue;
                         }
                         if !pending.borrow().dirty() {
@@ -184,6 +210,7 @@ impl Live {
                         let changes = pending.take();
                         let catalog = d.catalog.borrow().clone();
                         let list = live.clone();
+                        let queued = pending.clone();
                         p.busy.start();
                         d.worker(
                             move || changes.resolve(&path, id, &catalog),
@@ -197,10 +224,15 @@ impl Live {
                                     return;
                                 }
                                 p.busy.stop();
-                                if d.inventory.borrow().online(&list.place) {
-                                    list.apply(d, &p, update)
-                                } else {
+                                if queued.borrow().lost
+                                    || !d.inventory.borrow().online(&list.place)
+                                    || matches!(update, Update::Gone)
+                                {
                                     list.apply(d, &p, Update::Gone)
+                                } else if p.holding_row() {
+                                    queued.borrow_mut().defer(update);
+                                } else {
+                                    list.apply(d, &p, update)
                                 }
                             },
                         );
@@ -325,6 +357,40 @@ mod tests {
         assert!(rows[&root.join(first)].is_none());
         assert_eq!(rows[&root.join("new")].as_ref().unwrap().stamp.length, 2);
     }
+    #[test]
+    fn a_press_during_lookup_rechecks_both_batches_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = DirectoryId::read(root).unwrap();
+        let original = root.join(OsStr::from_bytes(b"first\xff"));
+        let later = root.join("second");
+        let mut pending = Changes::default();
+        pending.record("second".into());
+        pending.defer(Update::Partial(BTreeMap::from([(original.clone(), None)])));
+        fs::write(&original, b"new contents").unwrap();
+        let Update::Partial(rows) = pending.resolve(root, id, &Catalog::default()) else {
+            panic!("both names must be re-read");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&original].as_ref().unwrap().stamp.length, 12);
+        assert!(rows[&later].is_none());
+    }
+
+    #[test]
+    fn deferred_changes_stay_bounded_and_keep_directory_loss() {
+        let mut pending = Changes::default();
+        for i in 0..512 {
+            pending.record(i.to_string().into());
+        }
+        pending.defer(Update::Partial(BTreeMap::from([("one-more".into(), None)])));
+        assert!(pending.all && pending.names.is_empty());
+        pending.record("after-overflow".into());
+        assert!(pending.names.is_empty());
+        pending.defer(Update::Gone);
+        pending.defer(Update::Rescan);
+        assert!(pending.lost);
+    }
+
     #[test]
     fn never_rebinds_to_a_substitute_directory() {
         let dir = tempfile::tempdir().unwrap();
