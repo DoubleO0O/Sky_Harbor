@@ -17,11 +17,27 @@ _commit=@COMMIT@
 source=("sky-harbor-$_commit.tar")
 sha256sums=('@SHA256@')
 
-build() {
-    cd "$srcdir/sky-harbor"
+_harbor_build_env() {
     export CARGO_TARGET_DIR="$srcdir/target"
     export CARGO_NET_OFFLINE=true
-    export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build --remap-path-prefix=$HOME/.cargo=/cargo"
+    # Preserve Cargo's precedence and keep each remap intact even in paths
+    # containing spaces. The offline cache may live outside the default home.
+    local separator=$'\x1f' flags cache=${CARGO_HOME:-$HOME/.cargo}
+    if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+        flags=$CARGO_ENCODED_RUSTFLAGS
+    else
+        local -a words=()
+        read -r -a words <<< "${RUSTFLAGS:-}"
+        local IFS=$separator
+        flags="${words[*]}"
+    fi
+    flags="${flags:+$flags$separator}--remap-path-prefix=$srcdir=/build"
+    export CARGO_ENCODED_RUSTFLAGS="$flags$separator--remap-path-prefix=$cache=/cargo"
+}
+
+build() {
+    cd "$srcdir/sky-harbor"
+    _harbor_build_env
     cargo build --release --frozen --bin sky-harbor
     cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu |
         python3 -B packaging/arch/dependencies.py > "$srcdir/cargo-dependencies.tsv"
@@ -30,9 +46,7 @@ build() {
 
 check() {
     cd "$srcdir/sky-harbor"
-    export CARGO_TARGET_DIR="$srcdir/target"
-    export CARGO_NET_OFFLINE=true
-    export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build --remap-path-prefix=$HOME/.cargo=/cargo"
+    _harbor_build_env
     desktop-file-validate packaging/arch/io.github.DoubleO0O.SkyHarbor.desktop
     cargo test --release --frozen
 }

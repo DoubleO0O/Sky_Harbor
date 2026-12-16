@@ -5,6 +5,10 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo 'usage: bash packaging/arch/source.sh DESTINATION [COMMIT]' >&2
   exit 2
 fi
+if [[ $(git rev-parse --is-shallow-repository) != false ]]; then
+  echo 'A full Git history is required to calculate the package revision.' >&2
+  exit 1
+fi
 ref=HEAD
 if [[ $# -eq 2 ]]; then ref=$2; fi
 commit=$(git rev-parse --verify --end-of-options "$ref^{commit}")
