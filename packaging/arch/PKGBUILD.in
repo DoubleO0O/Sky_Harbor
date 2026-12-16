@@ -35,21 +35,24 @@ _harbor_build_env() {
     export CARGO_ENCODED_RUSTFLAGS="$flags$separator--remap-path-prefix=$cache=/cargo"
 }
 
-build() {
+# makepkg can call both phases in the same shell. Keep the encoded flags
+# local to each phase so check() reuses the compiled dependencies.
+build() (
+    set -o pipefail
     cd "$srcdir/sky-harbor"
     _harbor_build_env
     cargo build --release --frozen --bin sky-harbor
     cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu |
         python3 -B packaging/arch/dependencies.py > "$srcdir/cargo-dependencies.tsv"
     printf '%s\n' "$_commit" > "$srcdir/source-commit"
-}
+)
 
-check() {
+check() (
     cd "$srcdir/sky-harbor"
     _harbor_build_env
     desktop-file-validate packaging/arch/io.github.DoubleO0O.SkyHarbor.desktop
     cargo test --release --frozen
-}
+)
 
 package() {
     cd "$srcdir/sky-harbor"
