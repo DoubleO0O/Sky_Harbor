@@ -1,0 +1,422 @@
+//! Copy-only DnD and URI-based clipboard interop. External applications
+//! cannot instruct Harbor to delete arbitrary source files silently.
+use super::{Desktop, Id, argument, commands::Folder, listing::FileRow, widgets::*};
+use gtk::{
+    gdk::{self, ContentProvider},
+    gio, glib,
+    prelude::*,
+};
+use sky_harbor::{
+    catalog::scan::{Item, Kind},
+    fs_ops::{DirectoryId, Operation, Stamp},
+    navigation::Target,
+};
+use std::{collections::BTreeSet, ffi::OsStr, path::PathBuf, time::Duration};
+
+const COPIED: &str = "x-special/gnome-copied-files";
+const URIS: &str = "text/uri-list";
+const MAX_ITEMS: usize = 20_000;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) struct Offer {
+    content: ContentProvider,
+    rows: Vec<FileRow>,
+    operation: Operation,
+}
+impl Offer {
+    fn new(rows: Vec<FileRow>, operation: Operation) -> Option<Self> {
+        if rows.is_empty() || rows.len() > MAX_ITEMS || rows.iter().any(|r| r.trash.is_some()) {
+            return None;
+        }
+        let files: Vec<_> = rows
+            .iter()
+            .map(|row| gio::File::for_path(&row.item.path))
+            .collect();
+        let mut list = String::new();
+        let mut action = String::from(if operation == Operation::Copy {
+            "copy"
+        } else {
+            "cut"
+        });
+        for f in &files {
+            let uri = f.uri();
+            action.push('\n');
+            action.push_str(&uri);
+            list.push_str(&uri);
+            list.push_str("\r\n");
+            if list.len() > MAX_BYTES {
+                return None;
+            }
+        }
+        let content = ContentProvider::new_union(&[
+            ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()),
+            ContentProvider::for_bytes(COPIED, &glib::Bytes::from_owned(action.into_bytes())),
+            ContentProvider::for_bytes(URIS, &glib::Bytes::from_owned(list.into_bytes())),
+        ]);
+        Some(Self {
+            content,
+            rows,
+            operation,
+        })
+    }
+}
+fn parse(mime: &str, bytes: &[u8]) -> Option<(Operation, Vec<PathBuf>)> {
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    let mut lines = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_end_matches('\0')
+        .lines();
+    let operation = match mime {
+        COPIED => match lines.next()? {
+            "copy" => Operation::Copy,
+            "cut" => Operation::Move,
+            _ => return None,
+        },
+        URIS => Operation::Copy,
+        _ => return None,
+    };
+    let mut paths = vec![];
+    let mut unique = BTreeSet::new();
+    for uri in lines.filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        if !uri.starts_with("file://")
+            || uri.len() > 16384
+            || uri.contains('\0')
+            || paths.len() >= MAX_ITEMS
+        {
+            return None;
+        }
+        let path = argument(OsStr::new(uri), None)?;
+        if !path.is_absolute() || path.file_name().is_none() {
+            return None;
+        }
+        if unique.insert(path.clone()) {
+            paths.push(path)
+        }
+    }
+    (!paths.is_empty()).then_some((operation, paths))
+}
+pub(super) async fn read_bytes(
+    clipboard: &gdk::Clipboard,
+    types: &[&str],
+    limit: usize,
+) -> Option<(glib::GString, Vec<u8>)> {
+    let (stream, mime) = clipboard
+        .read_future(types, glib::Priority::DEFAULT)
+        .await
+        .ok()?;
+    let mut data = vec![];
+    loop {
+        let bytes = stream
+            .read_bytes_future(32768, glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        if bytes.is_empty() {
+            break;
+        }
+        if data.len() + bytes.len() > limit {
+            return None;
+        }
+        data.extend_from_slice(bytes.as_ref());
+    }
+    Some((mime, data))
+}
+
+async fn read(clipboard: &gdk::Clipboard) -> Option<(Operation, Vec<PathBuf>)> {
+    let (mime, data) = read_bytes(clipboard, &[COPIED, URIS], MAX_BYTES).await?;
+    parse(&mime, &data)
+}
+
+impl Desktop {
+    pub(super) fn copy(&self, id: Id, cut: bool) {
+        let rows = self.require_selection(id);
+        let count = rows.len();
+        if rows.is_empty() {
+            return;
+        }
+        let Some(w) = self.ui(id) else { return };
+        let Some(offer) = Offer::new(
+            rows,
+            if cut {
+                Operation::Move
+            } else {
+                Operation::Copy
+            },
+        ) else {
+            self.alert(id, "无法复制此选择，请先恢复回收站内容或减少选中项");
+            return;
+        };
+        if w.win.clipboard().set_content(Some(&offer.content)).is_err() {
+            self.alert(id, "未能写入系统剪贴板");
+            return;
+        }
+        self.clipboard.replace(Some(offer));
+        self.alert(
+            id,
+            &format!(
+                "已{} {count} 项，打开目标文件夹后按 Ctrl+V",
+                if cut { "剪切" } else { "复制" }
+            ),
+        )
+    }
+    pub(super) fn paste(&self, id: Id, copy_labels: bool) {
+        let (Some(ui), Some(dest)) = (self.ui(id), self.folder(id)) else {
+            return;
+        };
+        let clipboard = ui.win.clipboard();
+        let local = self
+            .clipboard
+            .borrow()
+            .as_ref()
+            .filter(|offer| {
+                clipboard.is_local() && clipboard.content().as_ref() == Some(&offer.content)
+            })
+            .map(|o| (o.operation, o.rows.clone()));
+        if let Some((operation, rows)) = local {
+            if operation == Operation::Move {
+                self.clipboard.take();
+                let _ = clipboard.set_content(None::<&ContentProvider>);
+            }
+            self.send_files(rows, dest, operation, copy_labels);
+            return;
+        }
+        self.clipboard.take();
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let result = glib::future_with_timeout(Duration::from_secs(4), read(&clipboard)).await;
+            let Some(d) = weak.upgrade() else { return };
+            match result {
+                Ok(Some((op, paths))) => d.receive_paths(dest, paths, op, copy_labels, None),
+                _ => d.alert(id, "剪贴板中没有可用的本地文件，或读取已超时"),
+            }
+        });
+    }
+    fn receive_paths(
+        &self,
+        mut dest: Folder,
+        paths: Vec<PathBuf>,
+        op: Operation,
+        copy_labels: bool,
+        child: Option<(PathBuf, Stamp)>,
+    ) {
+        let id = dest.target.window;
+        if paths.is_empty() || paths.len() > MAX_ITEMS {
+            self.alert(id, "文件选择过大或为空");
+            return;
+        }
+        let catalog = self.catalog.borrow().clone();
+        let trash = self.trash.root().to_path_buf();
+        self.worker(
+            move || {
+                let lookup = catalog.lookup();
+                let mut rows = vec![];
+                dest.id.verify(&dest.path).map_err(|e| e.to_string())?;
+                if let Some((path, stamp)) = child {
+                    if Stamp::read(&path).ok() != Some(stamp) {
+                        return Err("拖放目标已变化".to_owned());
+                    }
+                    dest.id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
+                    dest.path = path;
+                }
+                for p in paths {
+                    let Some(leaf) = p.file_name() else {
+                        return Err("只接受本地文件和文件夹".to_owned());
+                    };
+                    let parent = p
+                        .parent()
+                        .and_then(|p| p.canonicalize().ok())
+                        .ok_or_else(|| "来源目录不可用".to_owned())?;
+                    let path = parent.join(leaf);
+                    if path.starts_with(&trash) {
+                        return Err("请先恢复回收站中的项目".into());
+                    }
+                    let item = Item::read(path, &lookup)
+                        .map_err(|_| "有来源项目无法读取，未开始传输".to_owned())?;
+                    rows.push(FileRow::new(item, None));
+                }
+                Ok((dest, rows))
+            },
+            move |d, result| {
+                let (dest, rows) = match result {
+                    Ok(v) => v,
+                    Err(text) => {
+                        d.alert(id, &text);
+                        return;
+                    }
+                };
+                if op == Operation::Move {
+                    let Some(ui) = d.ui(id) else { return };
+                    let body = column(8);
+                    body.add_css_class("form");
+                    body.append(&label(
+                        &format!("移动来自其他应用的 {} 项？", rows.len()),
+                        "subhead",
+                    ));
+                    let dest_text = label(&format!("目标  {}", printable(&dest.path)), "small");
+                    dest_text.set_max_width_chars(48);
+                    dest_text.set_wrap(true);
+                    dest_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    body.append(&dest_text);
+                    let names = rows
+                        .iter()
+                        .map(|r| printable(&r.item.path))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let l = label(&names, "");
+                    l.set_max_width_chars(48);
+                    l.set_wrap(true);
+                    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    let list = scroll(&l);
+                    list.set_min_content_height(92);
+                    list.set_max_content_height(240);
+                    body.append(&list);
+                    let weak = d.weak.clone();
+                    ask(
+                        &ui,
+                        "确认移动",
+                        &body,
+                        &["取消", "仅复制", "移动"],
+                        1,
+                        move |decision| {
+                            if let Some(app) = weak.upgrade()
+                                && let Some(choice @ 1..=2) = decision
+                            {
+                                app.send_files(
+                                    rows,
+                                    dest,
+                                    if choice == 2 {
+                                        Operation::Move
+                                    } else {
+                                        Operation::Copy
+                                    },
+                                    copy_labels,
+                                )
+                            }
+                        },
+                    );
+                } else {
+                    d.send_files(rows, dest, op, copy_labels)
+                }
+            },
+        )
+    }
+    pub(super) fn drag_item(&self, anchor: &gtk::Box, item: &gtk::ListItem, t: Target) {
+        let source = gtk::DragSource::new();
+        source.set_actions(gdk::DragAction::COPY);
+        let weak = self.weak.clone();
+        let row = item.downgrade();
+        source.connect_prepare(move |_, _, _| {
+            let app = weak.upgrade()?;
+            let li = row.upgrade()?;
+            let p = app.pane_ui(t.window, t.pane)?;
+            let sel = p.selection.borrow().clone()?;
+            if li.position() >= sel.n_items() {
+                return None;
+            }
+            if !sel.is_selected(li.position()) {
+                sel.select_item(li.position(), true);
+            }
+            let offer = Offer::new(super::listing::selected(&sel), Operation::Copy)?;
+            let content = offer.content.clone();
+            app.drag.replace(Some(offer));
+            Some(content)
+        });
+        let weak = self.weak.clone();
+        source.connect_drag_end(move |_, _, _| {
+            if let Some(d) = weak.upgrade() {
+                d.drag.take();
+            }
+        });
+        anchor.add_controller(source);
+        self.drop_area(anchor, t.window, t.pane, Some(item.downgrade()));
+    }
+    pub(super) fn drop_area(
+        &self,
+        anchor: &gtk::Box,
+        id: Id,
+        n: usize,
+        row: Option<glib::WeakRef<gtk::ListItem>>,
+    ) {
+        let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let weak = self.weak.clone();
+        target.connect_drop(move |target, value, _, _| {
+            let (Some(app), Ok(files)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+                return false;
+            };
+            let Some(dest) = app.folder_at(id, n) else {
+                return false;
+            };
+            let folder = row
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .and_then(|i| i.item())
+                .and_downcast::<glib::BoxedAnyObject>()
+                .and_then(|obj| {
+                    let r = obj.borrow::<FileRow>();
+                    (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.stamp))
+                });
+            if folder.is_none()
+                && let Some(drag) = target.current_drop().and_then(|d| d.drag())
+                && let Some(offer) = app
+                    .drag
+                    .borrow()
+                    .as_ref()
+                    .filter(|o| o.content == drag.content())
+            {
+                app.send_files(offer.rows.clone(), dest, Operation::Copy, false);
+                return true;
+            }
+            let Some(paths) = files
+                .files()
+                .into_iter()
+                .map(|f| f.path())
+                .collect::<Option<Vec<_>>>()
+            else {
+                app.alert(id, "仅接受本地文件");
+                return false;
+            };
+            if paths.is_empty() || paths.len() > MAX_ITEMS {
+                return false;
+            }
+            app.receive_paths(dest, paths, Operation::Copy, false, folder);
+            true
+        });
+        anchor.add_controller(target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    #[test]
+    fn clipboard_rejects_network_urls_root_and_ambiguous_commands() {
+        for input in [
+            "https://example.org/abc",
+            "file://other/test",
+            "file:///",
+            "relative/path",
+            "file:///a%00b",
+        ] {
+            assert!(parse(URIS, input.as_bytes()).is_none())
+        }
+        assert!(parse(COPIED, b"delete\nfile:///tmp/a").is_none());
+        assert!(parse(URIS, &vec![b'x'; MAX_BYTES + 1]).is_none());
+    }
+    #[test]
+    fn clipboard_round_trips_local_uris_and_discards_duplicates() {
+        let (op, paths) = parse(
+            COPIED,
+            b"cut\nfile:///tmp/a%20b%FF%0A\nfile:///tmp/a%20b%FF%0A\0",
+        )
+        .unwrap();
+        assert_eq!(op, Operation::Move);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].as_os_str().as_bytes(), b"/tmp/a b\xff\n");
+        assert_eq!(
+            parse(URIS, b"# test\r\nfile:///x\r\n").unwrap(),
+            (Operation::Copy, vec![PathBuf::from("/x")])
+        );
+    }
+}

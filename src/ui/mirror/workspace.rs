@@ -1,0 +1,568 @@
+//! The compositor owns placement. The application owns only its own window
+//! descriptions. No saved numeric identifier is treated as proof of a live
+//! window, even when a newly started browser happens to allocate the same ID.
+use super::{Binding, Desktop, Id, Session, connect, live, send};
+use gtk::{gio, glib, prelude::*};
+use sky_harbor::{
+    devices::Inventory,
+    fs_ops::Control,
+    integration::{
+        Action, Capability, Error, LiveCard, Outcome, Status,
+        workspace::{Changes, Restore, Snapshot},
+    },
+    navigation::Place,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::{Rc, Weak},
+    time::Duration,
+};
+
+#[derive(Default)]
+pub(super) struct Workbench {
+    saved: RefCell<Option<Snapshot>>,
+    links: RefCell<BTreeMap<Id, Weak<Binding>>>,
+    active: RefCell<Option<Active>>,
+    operation: RefCell<Option<Rc<Control>>>,
+    committing: Cell<bool>,
+}
+struct Active {
+    plan: Restore,
+    cancel: Rc<Control>,
+    placeholder: Option<(Id, Weak<Binding>)>,
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.cancel.cancel()
+    }
+}
+
+impl Workbench {
+    fn begin(&self) -> Option<Rc<Control>> {
+        let mut op = self.operation.borrow_mut();
+        if op.is_some() {
+            return None;
+        }
+        let run = Rc::new(Control::default());
+        *op = Some(run.clone());
+        Some(run)
+    }
+    fn current(&self, cancel: &Rc<Control>) -> bool {
+        !cancel.is_cancelled()
+            && self
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|a| Rc::ptr_eq(cancel, &a.cancel))
+    }
+}
+
+async fn action_in_session(
+    d: &Desktop,
+    session: &Session,
+    action: Action,
+    cancel: &Control,
+) -> Result<Outcome, Error> {
+    let conn = connect(d.mirror.client(), Capability::Workspace, cancel).await?;
+    if conn.session() != session {
+        return Err(Error::Changed);
+    }
+    send(conn, action, cancel).await
+}
+
+impl Desktop {
+    fn bench(&self) -> &Workbench {
+        &self.mirror.workspace
+    }
+    pub(in crate::ui) fn workspace_path(&self) -> PathBuf {
+        self.session_path.with_file_name("workspace.json")
+    }
+    pub(in crate::ui) fn set_workspace(&self, saved: Snapshot) {
+        self.bench().saved.replace(Some(saved));
+    }
+    pub(in crate::ui) fn has_workspace(&self) -> bool {
+        self.bench()
+            .saved
+            .borrow()
+            .as_ref()
+            .is_some_and(Snapshot::has_cards)
+    }
+    pub(in crate::ui) fn workspace_busy(&self) -> bool {
+        self.bench().operation.borrow().is_some()
+    }
+    pub(in crate::ui) fn publishing_workspace(&self) -> bool {
+        self.bench().committing.get()
+    }
+    pub(in crate::ui) fn stop_workspace(&self) {
+        if let Some(op) = self.bench().operation.take() {
+            op.cancel();
+        }
+        self.bench().active.take();
+        self.bench().links.borrow_mut().clear();
+    }
+    fn live_link(&self, id: Id) -> bool {
+        let link = self.bench().links.borrow().get(&id).and_then(Weak::upgrade);
+        link.is_some_and(|link| self.ui(id).is_some_and(|ui| Rc::ptr_eq(&ui.binding, &link)))
+    }
+    fn retire_card(&self, id: Id) {
+        self.bench().links.borrow_mut().remove(&id);
+        if let Some(active) = self.bench().active.borrow_mut().as_mut() {
+            active.plan.closed(id);
+        }
+        let snapshot = {
+            let mut saved = self.bench().saved.borrow_mut();
+            let Some(s) = saved.as_mut() else { return };
+            if !s.retire(id) {
+                return;
+            }
+            s.id.clone()
+        };
+        let path = self.workspace_path();
+        self.worker(
+            move || Snapshot::retire_saved(&path, &snapshot, id),
+            |d, result| {
+                if result.is_err() {
+                    d.alert_active("关闭记录未能写入，下次恢复前请检查工作台")
+                }
+            },
+        );
+    }
+    pub(in crate::ui) fn retire_window(&self, id: Id) {
+        if self.live_link(id) {
+            self.retire_card(id)
+        }
+        if self.windows.borrow().len() == 1 {
+            self.stop_workspace()
+        }
+    }
+    fn vacant_home(&self) -> Option<(Id, Weak<Binding>)> {
+        let browser = self.browser.borrow();
+        let [window] = browser.windows.as_slice() else {
+            return None;
+        };
+        let [pane] = window.panes.as_slice() else {
+            return None;
+        };
+        if pane.tabs.len() != 1 || pane.tab().place != Place::Home {
+            return None;
+        }
+        self.ui(window.id)
+            .map(|ui| (window.id, Rc::downgrade(&ui.binding)))
+    }
+    fn unchanged_home(&self, candidate: &(Id, Weak<Binding>)) -> bool {
+        !self.queue.borrow().busy()
+            && self
+                .vacant_home()
+                .is_some_and(|(id, link)| id == candidate.0 && link.ptr_eq(&candidate.1))
+    }
+    fn discard_home(&self, id: Id) {
+        let ui = self.windows.borrow_mut().remove(&id);
+        self.browser.borrow_mut().close_window(id);
+        if let Some(ui) = ui {
+            ui.stop();
+            ui.win.destroy();
+        }
+    }
+    fn refresh_resume_links(&self) {
+        let pages = self
+            .browser
+            .borrow()
+            .windows
+            .iter()
+            .flat_map(|w| {
+                w.panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.tab().place == Place::Home)
+                    .map(move |(i, _)| (w.id, i))
+            })
+            .collect::<Vec<_>>();
+        for (id, n) in pages {
+            self.reload_pane(id, n)
+        }
+    }
+    pub(in crate::ui) fn save_workspace(&self) {
+        if self.queue.borrow().busy() {
+            self.alert_active("文件任务完成后再保存工作台");
+            return;
+        }
+        if self
+            .bench()
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.plan.expects_updates())
+        {
+            self.alert_active("还有未加载的隐藏卡或离线卡，已保留上次工作台");
+            return;
+        }
+        let Ok(saved) = Snapshot::capture(self.browser.borrow().clone()) else {
+            self.alert_active("当前窗口状态无法保存");
+            return;
+        };
+        let Some(run) = self.bench().begin() else {
+            self.alert_active("已有工作台操作正在进行");
+            return;
+        };
+        let links = self
+            .windows
+            .borrow()
+            .iter()
+            .map(|(&id, w)| {
+                w.binding.track(&run);
+                (id, w.binding.clone())
+            })
+            .collect::<Vec<_>>();
+        let Some(d) = self.weak.upgrade() else { return };
+        glib::spawn_future_local(async move {
+            let outcome = async {
+                let conn = connect(d.mirror.client(), Capability::Workspace, &run).await?;
+                let mut cards = Vec::with_capacity(links.len());
+                for (card, link) in &links {
+                    cards.push(LiveCard {
+                        card: *card,
+                        window: link.handle(conn.session(), &run).await?,
+                    });
+                }
+                let out = send(conn, saved.save_action(cards)?, &run).await?;
+                if out.status == Status::Partial || !out.cards.is_empty() {
+                    return Err(Error::Protocol);
+                }
+                live(&run)?;
+                Ok(())
+            }
+            .await;
+            if !d
+                .bench()
+                .operation
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| Rc::ptr_eq(c, &run))
+            {
+                return;
+            }
+            if let Err(error) = outcome {
+                d.bench().operation.take();
+                d.alert_active(&format!("{error}，未覆盖上次工作台"));
+                return;
+            }
+            // Publish locally only after the compositor has acknowledged the
+            // new immutable ID. A failed write leaves the old pair available.
+            let path = d.workspace_path();
+            let copy = saved.clone();
+            d.bench().committing.set(true);
+            let guard = d.app.hold();
+            let result = gio::spawn_blocking(move || copy.persist(&path)).await;
+            d.bench().committing.set(false);
+            d.bench().operation.take();
+            if matches!(result, Ok(Ok(()))) {
+                d.bench().active.take();
+                let count = links.len();
+                d.bench().links.replace(
+                    links
+                        .into_iter()
+                        .map(|(id, link)| (id, Rc::downgrade(&link)))
+                        .collect(),
+                );
+                d.set_workspace(saved);
+                d.refresh_resume_links();
+                d.alert_active(&format!("已保存工作台中的 {count} 个文件窗口"));
+            } else {
+                d.alert_active("无法写入本地工作台，请检查空间和原有快照");
+            }
+            drop(guard);
+        });
+    }
+}
+
+impl Desktop {
+    pub(in crate::ui) fn continue_workspace(&self) {
+        if self.queue.borrow().busy() {
+            self.alert_active("请等待文件任务结束再继续工作台");
+            return;
+        }
+        let Some(saved) = self
+            .bench()
+            .saved
+            .borrow()
+            .clone()
+            .filter(Snapshot::has_cards)
+        else {
+            self.alert_active("没有可继续的已保存工作台");
+            return;
+        };
+        let known = self
+            .bench()
+            .links
+            .borrow()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let vacant = if known.is_empty() {
+            self.vacant_home()
+        } else {
+            None
+        };
+        if known.is_empty() && vacant.is_none() {
+            self.alert_active("为保留当前标签页，请在只打开首页时继续工作台");
+            return;
+        }
+        let Some(run) = self.bench().begin() else {
+            self.alert_active("已有工作台操作正在进行");
+            return;
+        };
+        let Some(d) = self.weak.upgrade() else { return };
+        let action = saved.restore_action(&self.inventory.borrow());
+        let guard = self.app.hold();
+        glib::spawn_future_local(async move {
+            let start = async {
+                let conn = connect(d.mirror.client(), Capability::Workspace, &run).await?;
+                let session = conn.session().clone();
+                let out = send(conn, action, &run).await?;
+                if d.queue.borrow().busy()
+                    || vacant.as_ref().is_some_and(|home| !d.unchanged_home(home))
+                {
+                    return Err(Error::Changed);
+                }
+                if d.bench()
+                    .saved
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|current| current.id != saved.id)
+                {
+                    return Err(Error::Changed);
+                }
+                let mut plan = Restore::new(saved.clone(), session.clone());
+                for card in known {
+                    if !d.live_link(card) {
+                        return Err(Error::Changed);
+                    }
+                    plan.reuse_live(card)?;
+                }
+                let changes = plan.begin(&session, &out, &d.inventory.borrow())?;
+                Ok((plan, changes))
+            }
+            .await;
+            if !d
+                .bench()
+                .operation
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| Rc::ptr_eq(c, &run))
+            {
+                return;
+            }
+            d.bench().operation.take();
+            match start {
+                Err(e) => d.alert_active(&format!("{e}，已保留当前页面，可从菜单继续本地会话")),
+                Ok((plan, changes)) => {
+                    let mut placeholder = None;
+                    if let Some((id, _)) = vacant {
+                        let mut shell = saved.shell(&d.browser.borrow());
+                        d.discard_home(id);
+                        if changes.open.is_empty() {
+                            let home = shell.new_window(Place::Home).window;
+                            d.browser.replace(shell);
+                            d.show_window(home, false);
+                            placeholder = d.vacant_home();
+                        } else {
+                            d.browser.replace(shell);
+                        }
+                    }
+                    let cancel = Rc::new(Control::default());
+                    d.bench().active.replace(Some(Active {
+                        plan,
+                        cancel: cancel.clone(),
+                        placeholder,
+                    }));
+                    d.apply_workspace(changes, &cancel, true);
+                    d.poll_workspace(cancel);
+                }
+            }
+            drop(guard);
+        });
+    }
+
+    fn apply_workspace(&self, changes: Changes, cancel: &Rc<Control>, initial: bool) {
+        if !self.bench().current(cancel) {
+            return;
+        }
+        let closed = changes.close.len();
+        for id in changes.close {
+            // A peer may retire a descriptor, never close a local window or
+            // interrupt an in-progress operation on the user's behalf.
+            self.retire_card(id);
+        }
+        if !changes.open.is_empty() {
+            let home = self
+                .bench()
+                .active
+                .borrow_mut()
+                .as_mut()
+                .and_then(|a| a.placeholder.take());
+            if let Some(ref point) = home
+                && self.unchanged_home(point)
+            {
+                self.discard_home(point.0);
+            }
+        }
+        let opened = changes.open.len();
+        for window in changes.open {
+            let id = window.id;
+            if self.ui(id).is_some() || self.browser.borrow().window(id).is_some() {
+                self.alert_active("窗口标识冲突，已保留当前标签");
+                continue;
+            }
+            {
+                let mut browser = self.browser.borrow_mut();
+                browser.windows.push(window);
+                if browser.active.is_none() {
+                    browser.active = Some(id)
+                }
+            }
+            self.show_window(id, false);
+            self.adopt_card(id, cancel);
+        }
+        if !changes.missing.is_empty() || !changes.offline.is_empty() || closed > 0 {
+            self.alert_active(&format!(
+                "工作台有 {} 张离线卡、{} 张缺失卡、{} 张已关闭卡，其余内容已保留",
+                changes.offline.len(),
+                changes.missing.len(),
+                closed
+            ));
+        } else if initial {
+            self.alert_active(if opened == 0 {
+                "已复用现有窗口，隐藏卡将在翻到时加载"
+            } else {
+                "已恢复可见窗口，隐藏卡将在翻到时加载"
+            });
+        }
+    }
+
+    fn adopt_card(&self, id: Id, cancel: &Rc<Control>) {
+        let Some(ui) = self.ui(id) else { return };
+        let (session, snapshot) = {
+            let active = self.bench().active.borrow();
+            let Some(a) = active.as_ref() else { return };
+            (a.plan.session().clone(), a.plan.snapshot_id().clone())
+        };
+        let link = ui.binding.clone();
+        self.bench()
+            .links
+            .borrow_mut()
+            .insert(id, Rc::downgrade(&link));
+        let task = Rc::new(Control::default());
+        link.track(&task);
+        let owner = cancel.clone();
+        let Some(d) = self.weak.upgrade() else { return };
+        glib::spawn_future_local(async move {
+            let result = async {
+                let window = link.handle(&session, &task).await?;
+                if !d.bench().current(&owner) || !d.live_link(id) {
+                    return Err(Error::Cancelled);
+                }
+                let action = Action::Attach {
+                    snapshot,
+                    card: id,
+                    window,
+                };
+                let out = action_in_session(&d, &session, action, &task).await?;
+                if out.status == Status::Partial || !out.cards.is_empty() {
+                    return Err(Error::Protocol);
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = result
+                && d.bench().current(&owner)
+                && d.live_link(id)
+            {
+                d.fallback(id, e, "窗口已按本地方式打开", false);
+            }
+        });
+    }
+    fn poll_workspace(&self, cancel: Rc<Control>) {
+        if !self.bench().current(&cancel)
+            || !self
+                .bench()
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|a| a.plan.expects_updates())
+        {
+            return;
+        }
+        let weak = self.weak.clone();
+        glib::timeout_add_local_once(Duration::from_millis(650), move || {
+            let Some(d) = weak.upgrade() else { return };
+            if !d.bench().current(&cancel) {
+                return;
+            }
+            let (session, action) = {
+                let active = d.bench().active.borrow();
+                let Some(a) = active.as_ref() else { return };
+                (a.plan.session().clone(), a.plan.pending_action())
+            };
+            glib::spawn_future_local(async move {
+                let result = action_in_session(&d, &session, action, &cancel).await;
+                if !d.bench().current(&cancel) {
+                    return;
+                }
+                let result = result.and_then(|out| {
+                    let mut active = d.bench().active.borrow_mut();
+                    active.as_mut().ok_or(Error::Cancelled)?.plan.update(
+                        &session,
+                        &out,
+                        &d.inventory.borrow(),
+                    )
+                });
+                match result {
+                    Ok(delta) => {
+                        d.apply_workspace(delta, &cancel, false);
+                        d.poll_workspace(cancel);
+                    }
+                    Err(e) => {
+                        d.bench().active.take();
+                        d.alert_active(&format!("{e}，已停止等待隐藏卡，可再次继续工作台"));
+                    }
+                }
+            });
+        });
+    }
+
+    pub(in crate::ui) fn workspace_devices(&self, before: &Inventory) {
+        let (session, cancel, actions) = {
+            let active = self.bench().active.borrow();
+            let Some(a) = active.as_ref() else { return };
+            let old = a.plan.availability(before);
+            let actions = a
+                .plan
+                .availability(&self.inventory.borrow())
+                .into_iter()
+                .filter(|item| !old.contains(item))
+                .collect::<Vec<_>>();
+            (a.plan.session().clone(), a.cancel.clone(), actions)
+        };
+        if actions.is_empty() {
+            return;
+        }
+        let Some(d) = self.weak.upgrade() else { return };
+        glib::spawn_future_local(async move {
+            for action in actions {
+                if !d.bench().current(&cancel) {
+                    return;
+                }
+                if action_in_session(&d, &session, action, &cancel)
+                    .await
+                    .is_err()
+                    && d.bench().current(&cancel)
+                {
+                    d.alert_active("未能同步设备状态，目录仍按本机挂载状态显示");
+                    break;
+                }
+            }
+        });
+    }
+}
