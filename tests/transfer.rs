@@ -622,3 +622,43 @@ fn copying_one_name_of_an_unchanged_file_keeps_the_original_links() {
     assert_eq!(fs::metadata(&output).unwrap().nlink(), 1);
     assert_ne!(fs::metadata(&output).unwrap().ino(), before.inode);
 }
+
+#[test]
+fn a_growing_staged_file_preserves_an_approved_destination_and_source() {
+    for edit_at in [4, 8] {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("existing");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("one"), b"safe").unwrap();
+        fs::write(source.join("two"), b"safe").unwrap();
+        fs::write(&destination, b"old").unwrap();
+        let before = Stamp::read(&destination).unwrap();
+        let mut first = None;
+        let mut changed = false;
+        let outcome = Transfer::new(&source, &destination, Operation::Move)
+            .with(Collision::Replace(before))
+            .run_observed(&Control::default(), |n| {
+                if n == 4 {
+                    let mut items = fs::read_dir(stage_in(dir.path()).join("payload")).unwrap();
+                    first = Some(items.next().unwrap().unwrap().path());
+                    assert!(items.next().is_none());
+                }
+                if n == edit_at {
+                    let file = fs::OpenOptions::new()
+                        .write(true)
+                        .open(first.as_ref().unwrap())
+                        .unwrap();
+                    file.set_len(1024 * 1024).unwrap();
+                    changed = true;
+                }
+            });
+        assert!(changed);
+        assert!(matches!(outcome, Err(Failure::Verification)), "{outcome:?}");
+        assert_eq!(Stamp::read(&destination).unwrap(), before);
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert_eq!(fs::read(source.join("one")).unwrap(), b"safe");
+        assert_eq!(fs::read(source.join("two")).unwrap(), b"safe");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}

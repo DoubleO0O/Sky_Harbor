@@ -50,7 +50,7 @@ impl Receipt {
             None => return false,
         };
         if relative.as_os_str().is_empty() {
-            expected.same_after_rename(observed)
+            expected.same_after_rename(self.published) && self.published == observed
         } else {
             expected == observed
         }
@@ -80,6 +80,13 @@ fn partial(destination: &Path, recovery: Option<PathBuf>, reason: impl ToString)
         destination: destination.to_path_buf(),
         recovery,
         reason: reason.to_string(),
+    }
+}
+
+fn interrupted_copy(destination: &Path, backup: Option<PathBuf>, cause: Failure) -> Failure {
+    match cause {
+        Failure::Cancelled => partial(destination, backup, "已停止核对副本，源文件仍在原位置"),
+        error => partial(destination, backup, error),
     }
 }
 
@@ -262,8 +269,8 @@ impl Transfer {
             stamp
         } else {
             manifest
-                .check_published(&path)
-                .map_err(|e| partial(&public, backup.clone(), e))?
+                .check_published(&path, control)
+                .map_err(|err| interrupted_copy(&public, backup.clone(), err))?
         };
         Ok(Outcome::Done(Receipt {
             path: public,
@@ -364,6 +371,24 @@ mod tests {
         assert_eq!(destination, target);
         assert_eq!(recovery, Some(backup));
         assert!(reason.contains("源文件仍在原位置"));
+        assert!(!reason.contains("未发布"));
+    }
+
+    #[test]
+    fn stopping_the_copy_readback_reports_the_published_target_and_backup() {
+        let target = Path::new("visible");
+        let backup = PathBuf::from("previous");
+        let Failure::Published {
+            destination,
+            recovery,
+            reason,
+        } = interrupted_copy(target, Some(backup.clone()), Failure::Cancelled)
+        else {
+            panic!("missing published status");
+        };
+        assert_eq!(destination, target);
+        assert_eq!(recovery, Some(backup));
+        assert!(reason.contains("停止核对副本"));
         assert!(!reason.contains("未发布"));
     }
 

@@ -6,10 +6,10 @@ mod sync;
 
 use self::sync::FileSync;
 use super::{
-    Control, Failure, Stamp, attributes, exclusive_rename,
+    Control, Failure, Operation, Stamp, attributes, exclusive_rename,
     pin::{Parent, Stage, descriptor},
 };
-use rustix::fs::{AtFlags, CWD, OFlags, StatxFlags, statx};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, StatxFlags, open, statx};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -17,6 +17,7 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const BLOCK: usize = 256 * 1024;
@@ -46,6 +47,13 @@ struct Entry {
     copy: Stamp,
     is_dir: bool,
     hash: Option<[u8; 32]>,
+    access: Option<Arc<attributes::Access>>,
+}
+
+impl Entry {
+    fn access(&self) -> Result<&attributes::Access, Failure> {
+        self.access.as_deref().ok_or(Failure::Changed)
+    }
 }
 
 /// Only the root is renamed at publication. From the first observation of
@@ -56,14 +64,17 @@ struct Published<'a> {
 }
 
 impl Published<'_> {
-    fn checked_path(&self, entry: &Entry) -> Result<PathBuf, Failure> {
-        let path = resolve(self.path, &entry.relative);
-        let expected = if entry.relative.as_os_str().is_empty() {
+    fn stamp(&self, entry: &Entry) -> Stamp {
+        if entry.relative.as_os_str().is_empty() {
             self.root
         } else {
             entry.copy
-        };
-        if Stamp::read(&path)? != expected {
+        }
+    }
+
+    fn checked_path(&self, entry: &Entry) -> Result<PathBuf, Failure> {
+        let path = resolve(self.path, &entry.relative);
+        if Stamp::read(&path)? != self.stamp(entry) {
             return Err(Failure::Changed);
         }
         Ok(path)
@@ -123,11 +134,21 @@ impl RetiredFiles {
             && let Some(hash) = entry.hash
         {
             // Do not chase an appending writer during the committed cleanup.
-            let mut input = open_input(origin, node)?.take(node.length.saturating_add(1));
+            let mut input = open_input(origin, node)?;
+            entry.access()?.verify(&input, true)?;
             self.buffer.resize(BLOCK, 0);
-            if read_digest(&mut input, &Control::default(), &mut self.buffer)? != hash {
+            if read_digest(
+                &mut input,
+                node.length,
+                &Control::default(),
+                &mut self.buffer,
+            )? != Some(hash)
+            {
                 return Err(Failure::Changed);
             }
+        }
+        if root && entry.hash.is_none() {
+            entry.access()?.verify_link(origin, true)?;
         }
         published.checked_path(entry)?;
         node.verify(origin)?;
@@ -142,12 +163,14 @@ struct LinkGroup {
     hash: [u8; 32],
     count: u64,
     expected: u64,
+    access: Arc<attributes::Access>,
 }
 
 #[derive(Default)]
 pub(super) struct Manifest {
     entries: Vec<Entry>,
     directories: HashSet<(u64, u64)>,
+    root_children: usize,
     pub bytes: u64,
 }
 
@@ -163,6 +186,38 @@ fn open_input(path: &Path, expected: Stamp) -> Result<File, Failure> {
     Ok(f)
 }
 
+/// An O_PATH descriptor can pin the symlink without opening its referent.
+fn open_link(path: &Path) -> Result<File, Failure> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let link = File::from(open(path, flags, Mode::empty()).map_err(io::Error::from)?);
+    if !link.metadata()?.is_symlink() {
+        return Err(Failure::Changed);
+    }
+    Ok(link)
+}
+
+fn verify_directory(
+    dir: &File,
+    access: &attributes::Access,
+    mut remaining: usize,
+    moving: bool,
+    control: &Control,
+) -> Result<(), Failure> {
+    control.check()?;
+    access.verify(dir, moving)?;
+    // Each expected child is checked by path. Reject missing or additional
+    // names as well, including an insertion that preserves mtime and size.
+    for item in fs::read_dir(descriptor(dir))? {
+        control.check()?;
+        item?;
+        remaining = remaining.checked_sub(1).ok_or(Failure::Changed)?;
+    }
+    if remaining != 0 {
+        return Err(Failure::Changed);
+    }
+    Ok(())
+}
+
 pub fn sha256(path: &Path, control: &Control) -> Result<[u8; 32], Failure> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() {
@@ -170,29 +225,38 @@ pub fn sha256(path: &Path, control: &Control) -> Result<[u8; 32], Failure> {
     }
     let expected = Stamp::from_metadata(&m);
     let mut file = open_input(path, expected)?;
-    let hash = read_digest(&mut file, control, &mut vec![0; BLOCK])?;
+    let hash = read_digest(&mut file, expected.length, control, &mut vec![0; BLOCK])?
+        .ok_or(Failure::Changed)?;
     expected.verify(path)?;
     Ok(hash)
 }
 
+/// A short or growing file has no digest for the expected generation. Probe
+/// at most one byte beyond the known length, even for a continuous writer.
 fn read_digest(
     file: &mut impl Read,
+    mut remaining: u64,
     control: &Control,
     buffer: &mut [u8],
-) -> Result<[u8; 32], Failure> {
+) -> Result<Option<[u8; 32]>, Failure> {
+    debug_assert!(!buffer.is_empty());
     let mut h = Sha256::new();
     loop {
         control.check()?;
-        let n = match file.read(buffer) {
+        let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let n = match file.read(&mut buffer[..limit]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             other => other?,
         };
         if n == 0 {
-            break;
+            return Ok((remaining == 0).then(|| h.finalize().into()));
         }
+        if n as u64 > remaining {
+            return Ok(None);
+        }
+        remaining -= n as u64;
         h.update(&buffer[..n]);
     }
-    Ok(h.finalize().into())
 }
 
 struct PendingFile {
@@ -252,12 +316,10 @@ impl Manifest {
         }
         Ok(Published { path, root })
     }
-    pub fn check_published(&self, destination: &Path) -> Result<Stamp, Failure> {
-        let published = self.publication(destination)?;
-        for entry in &self.entries {
-            published.checked_path(entry)?;
-        }
-        Ok(published.root)
+    pub fn check_published(&self, destination: &Path, control: &Control) -> Result<Stamp, Failure> {
+        Ok(self
+            .verify_target(destination, Operation::Copy, control)?
+            .root)
     }
     pub fn check_stage(&self, payload: &Path, control: &Control) -> Result<(), Failure> {
         for entry in &self.entries {
@@ -287,27 +349,79 @@ impl Manifest {
         control: &Control,
     ) -> Result<Stamp, Failure> {
         self.check_source(source, control)?;
-        let published = self.verify_move_target(destination, control)?;
+        let published = self.verify_target(destination, Operation::Move, control)?;
         self.retire_verified(source, &published, from, to, control)?;
         Ok(published.root)
     }
 
-    fn verify_move_target<'a>(
+    fn verify_target<'a>(
         &self,
         destination: &'a Path,
+        operation: Operation,
         control: &Control,
     ) -> Result<Published<'a>, Failure> {
+        control.check()?;
         let published = self.publication(destination)?;
+        let mut buffer = Vec::new();
         for entry in &self.entries {
             control.check()?;
             let target = published.checked_path(entry)?;
-            if let Some(hash) = entry.hash
-                && sha256(&target, control)? != hash
+            let root = entry.relative.as_os_str().is_empty();
+            // A rename can mask an intervening change to the root's ctime.
+            // Recheck its bytes even for a copy. Moves still verify every file.
+            if (root || operation == Operation::Move)
+                && let Some(hash) = entry.hash
             {
-                return Err(Failure::Verification);
+                let expected = published.stamp(entry);
+                let mut file = open_input(&target, expected)?;
+                if root {
+                    if file.metadata()?.nlink() != 1 {
+                        return Err(Failure::Changed);
+                    }
+                    entry
+                        .access()?
+                        .verify(&file, operation == Operation::Move)?;
+                }
+                buffer.resize(BLOCK, 0);
+                if read_digest(&mut file, expected.length, control, &mut buffer)? != Some(hash) {
+                    return Err(Failure::Verification);
+                }
+                expected.verify(&target)?;
+            }
+            if root && entry.is_dir {
+                self.check_root_members(&published, entry.access()?, operation, control)?;
+            } else if root && entry.hash.is_none() {
+                entry
+                    .access()?
+                    .verify_link(&target, operation == Operation::Move)?;
+                published.root.verify(&target)?;
             }
         }
         Ok(published)
+    }
+
+    fn check_root_members(
+        &self,
+        published: &Published<'_>,
+        access: &attributes::Access,
+        operation: Operation,
+        control: &Control,
+    ) -> Result<(), Failure> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+            .open(published.path)?;
+        if Stamp::from_metadata(&dir.metadata()?) != published.root {
+            return Err(Failure::Changed);
+        }
+        verify_directory(
+            &dir,
+            access,
+            self.root_children,
+            operation == Operation::Move,
+            control,
+        )?;
+        published.root.verify(published.path)
     }
 
     fn retire_verified(
@@ -372,9 +486,18 @@ impl Manifest {
             let (_parent, origin) = holding.pin_retired(&entry.relative)?;
             if entry.is_dir {
                 published.checked_path(entry)?;
-                if !entry.source.same_node(Stamp::read(&origin)?) {
+                // Removing verified children advances the directory times.
+                // Retain an independent check on its identity and metadata.
+                let dir = OpenOptions::new()
+                    .read(true)
+                    .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+                    .open(&origin)?;
+                let actual = Stamp::from_metadata(&dir.metadata()?);
+                if !entry.source.same_node(actual) {
                     return Err(Failure::Changed);
                 }
+                entry.access()?.verify(&dir, true)?;
+                actual.verify(&origin)?;
                 fs::remove_dir(&origin)?;
             } else {
                 files.remove(entry, &origin, published)?;
@@ -412,7 +535,13 @@ impl Traversal<'_> {
         for mut item in self.pending.drain(..) {
             self.control.check()?;
             item.file.rewind()?;
-            if read_digest(&mut item.file, self.control, &mut self.buffer)? != item.digest {
+            if read_digest(
+                &mut item.file,
+                item.stamp.length,
+                self.control,
+                &mut self.buffer,
+            )? != Some(item.digest)
+            {
                 return Err(Failure::Verification);
             }
             // Read the descriptor that we created, and also require its name
@@ -442,10 +571,13 @@ impl Traversal<'_> {
             {
                 return Err(Failure::Changed);
             }
-            let mut file = open_input(&group.first, actual)?.take(actual.length.saturating_add(1));
-            if read_digest(&mut file, self.control, &mut self.buffer)? != group.hash {
+            let mut file = open_input(&group.first, actual)?;
+            if read_digest(&mut file, actual.length, self.control, &mut self.buffer)?
+                != Some(group.hash)
+            {
                 return Err(Failure::Verification);
             }
+            group.access.verify(&file, self.moving)?;
             actual.verify(&group.first)?;
             group.stamp = actual;
         }
@@ -473,14 +605,21 @@ impl Traversal<'_> {
         }
         let mut hash = None;
         let mut created = None;
+        let mut access = None;
         if meta.is_symlink() {
             let text = fs::read_link(source)?;
             symlink(&text, dest)?;
-            self.staging.track(dest, Stamp::read(dest)?, false)?;
+            let link = open_link(dest)?;
+            let initial = Stamp::from_metadata(&link.metadata()?);
+            self.staging.track(dest, initial, false)?;
             if fs::read_link(dest)? != text {
                 return Err(Failure::Verification);
             }
-            attributes::link(source, &meta, dest, self.moving)?;
+            let (proof, written) = attributes::link(source, &meta, &link, self.moving)?;
+            created = Some(written);
+            if depth == 0 {
+                access = Some(Arc::new(proof));
+            }
         } else if meta.is_dir() {
             if !journal.directories.insert((meta.dev(), meta.ino())) {
                 return Err(Failure::Unsupported);
@@ -493,7 +632,8 @@ impl Traversal<'_> {
                 return Err(Failure::Changed);
             }
             fs::create_dir(dest)?;
-            self.staging.track(dest, Stamp::read(dest)?, true)?;
+            let directory = Stamp::read(dest)?;
+            self.staging.track(dest, directory, true)?;
             let mut planned = 0usize;
             // Keep the original directory pinned across progress callbacks.
             // A replacement named like it cannot redirect subsequent reads.
@@ -510,22 +650,25 @@ impl Traversal<'_> {
             }
             // A directory is never committed before all its file contents.
             self.verify_files()?;
-            let mut staged = 0usize;
-            for entry in fs::read_dir(dest)? {
-                self.control.check()?;
-                entry?;
-                staged += 1;
-            }
-            if staged != planned {
-                return Err(Failure::Changed);
+            if depth == 0 {
+                journal.root_children = planned;
             }
             let f = OpenOptions::new()
                 .read(true)
                 .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
                 .open(dest)?;
-            attributes::apply(&input, &meta, &f, self.moving)?;
+            if !directory.same_node(Stamp::from_metadata(&f.metadata()?)) {
+                return Err(Failure::Changed);
+            }
+            // Capture our own last change before syncing. An intervening edit
+            // must not become the baseline for a nested directory.
+            let (proof, written) = attributes::apply(&input, &meta, &f, self.moving)?;
             f.sync_all()?;
-            created = Some(Stamp::from_metadata(&f.metadata()?));
+            verify_directory(&f, &proof, planned, self.moving, self.control)?;
+            created = Some(written);
+            if depth == 0 || self.moving {
+                access = Some(Arc::new(proof));
+            }
         } else if meta.is_file()
             && let Some(group) = self.links.get_mut(&(meta.dev(), meta.ino()))
         {
@@ -537,6 +680,7 @@ impl Traversal<'_> {
             fs::hard_link(&group.first, dest).map_err(|_| Failure::Metadata)?;
             self.staging.track(dest, Stamp::read(dest)?, false)?;
             group.count += 1;
+            access = Some(group.access.clone());
             hash = Some(group.hash);
         } else if meta.is_file() {
             let mut input = open_input(source, stamp)?;
@@ -573,8 +717,13 @@ impl Traversal<'_> {
                 return Err(Failure::Changed);
             }
             let expected: [u8; 32] = digest.finalize().into();
-            attributes::apply(&input, &meta, &output, self.moving)?;
-            let written = Stamp::from_metadata(&output.metadata()?);
+            let (proof, written) = attributes::apply(&input, &meta, &output, self.moving)?;
+            if depth == 0 || meta.nlink() > 1 {
+                access = Some(Arc::new(proof));
+            }
+            if written.length != stamp.length {
+                return Err(Failure::Verification);
+            }
             created = Some(written);
             self.pending.push(PendingFile {
                 file: output,
@@ -596,6 +745,7 @@ impl Traversal<'_> {
                         hash: expected,
                         count: 1,
                         expected: meta.nlink(),
+                        access: access.clone().ok_or(Failure::Changed)?,
                     },
                 );
             }
@@ -618,6 +768,7 @@ impl Traversal<'_> {
             copy,
             hash,
             is_dir: meta.is_dir(),
+            access,
         });
         Ok(())
     }

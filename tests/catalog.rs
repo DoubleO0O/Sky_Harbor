@@ -459,3 +459,37 @@ fn search_and_move_distinguish_a_non_utf8_name_from_visible_lookalikes() {
     assert_eq!(fs::read(similar).unwrap(), b"replacement");
     assert_eq!(fs::read(literal).unwrap(), b"literal");
 }
+
+#[test]
+fn a_later_root_edit_cannot_reuse_the_publication_receipt() {
+    use sky_harbor::fs_ops::Stamp;
+
+    for op in [Operation::Copy, Operation::Move] {
+        let dir = tempdir().unwrap();
+        let from = dir.path().join("in");
+        let to = dir.path().join("out");
+        fs::write(&from, b"start").unwrap();
+        let mut c = Catalog::default();
+        c.set_many(std::slice::from_ref(&from), 1, true).unwrap();
+        let plan = c.plan(&from);
+        let Outcome::Done(receipt) = Transfer::new(&from, &to, op)
+            .run(&Control::default())
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mtime = fs::metadata(&to).unwrap().modified().unwrap();
+        for _ in 0..100 {
+            fs::write(&to, b"later").unwrap();
+            fs::File::open(&to).unwrap().set_modified(mtime).unwrap();
+            if Stamp::read(&to).unwrap() != receipt.published {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_ne!(Stamp::read(&to).unwrap(), receipt.published);
+        assert!(c.published(&plan, &receipt, true).is_err());
+        assert!(c.tags(&to).is_empty());
+        assert_eq!(fs::read(&to).unwrap(), b"later");
+    }
+}

@@ -1,11 +1,12 @@
 //! Preserve transferable Linux access metadata on the private staging side.
 //! Never install capabilities or a new security label on behalf of a file.
-use super::Failure;
+use super::{Failure, Stamp};
 use rustix::{
-    fs::{self, AtFlags, CWD, Timestamps, XattrFlags},
+    fs::{self, AtFlags, Timestamps, XattrFlags},
     io::Errno,
     time::Timespec,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -21,6 +22,61 @@ use std::{
 const LIMIT: usize = 65536;
 const TOTAL_LIMIT: usize = 4 * 1024 * 1024;
 type Attributes = BTreeMap<OsString, Vec<u8>>;
+
+/// Rename and hard-link operations can advance ctime. Preserve independent
+/// evidence for metadata that does not participate in the data digest.
+/// Use bounded storage even when a file has large user attributes.
+#[derive(PartialEq, Eq)]
+pub(super) struct Access {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    digest: Option<[u8; 32]>,
+}
+
+impl Access {
+    fn new(meta: &Metadata, attrs: &Attributes) -> Self {
+        let digest = (!attrs.is_empty()).then(|| {
+            let mut hash = Sha256::new();
+            for (name, value) in attrs {
+                for part in [name.as_bytes(), value.as_slice()] {
+                    hash.update((part.len() as u64).to_le_bytes());
+                    hash.update(part);
+                }
+            }
+            hash.finalize().into()
+        });
+        Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode(),
+            digest,
+        }
+    }
+
+    pub(super) fn read(file: &File, strict: bool) -> Result<Self, Failure> {
+        Ok(Self::new(&file.metadata()?, &read(file, strict)?))
+    }
+
+    pub(super) fn verify(&self, file: &File, strict: bool) -> Result<(), Failure> {
+        if Self::read(file, strict)? != *self {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_link(&self, path: &Path, strict: bool) -> Result<(), Failure> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_symlink()
+            || meta.nlink() != 1
+            || (strict && supported(fs::llistxattr_query(path))? != 0)
+            || Self::new(&meta, &Attributes::new()) != *self
+        {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+}
 
 fn supported(value: rustix::io::Result<usize>) -> Result<usize, Failure> {
     match value {
@@ -85,7 +141,7 @@ pub(super) fn apply(
     meta: &Metadata,
     dest: &File,
     moving: bool,
-) -> Result<(), Failure> {
+) -> Result<(Access, Stamp), Failure> {
     check_owner(meta, &dest.metadata()?, moving)?;
     let wanted = read(source, moving)?;
     let inherited = read(dest, false)?;
@@ -100,21 +156,23 @@ pub(super) fn apply(
     }
     dest.set_times(FileTimes::new().set_modified(meta.modified()?))?;
     let after = dest.metadata()?;
-    if read(dest, false)? != wanted
+    check_owner(meta, &after, moving)?;
+    if (after.is_file() && after.nlink() != 1)
+        || read(dest, false)? != wanted
         || after.mode() & 0o7777 != meta.mode() & 0o777
         || (moving && (after.mtime(), after.mtime_nsec()) != (meta.mtime(), meta.mtime_nsec()))
     {
         return Err(Failure::Metadata);
     }
-    Ok(())
+    Ok((Access::new(&after, &wanted), Stamp::from_metadata(&after)))
 }
 
 pub(super) fn link(
     source: &Path,
     meta: &Metadata,
-    dest: &Path,
+    dest: &File,
     moving: bool,
-) -> Result<(), Failure> {
+) -> Result<(Access, Stamp), Failure> {
     if moving && (meta.nlink() != 1 || supported(fs::llistxattr_query(source))? != 0) {
         return Err(Failure::Metadata);
     }
@@ -128,11 +186,24 @@ pub(super) fn link(
             tv_nsec: meta.mtime_nsec(),
         },
     };
-    fs::utimensat(CWD, dest, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-    let after = std::fs::symlink_metadata(dest)?;
+    // Use the link itself even if its original name has been replaced.
+    fs::utimensat(
+        dest,
+        "",
+        &times,
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(io::Error::from)?;
+    let after = dest.metadata()?;
     check_owner(meta, &after, moving)?;
-    if moving && (after.mtime(), after.mtime_nsec()) != (meta.mtime(), meta.mtime_nsec()) {
+    if !after.is_symlink()
+        || after.nlink() != 1
+        || (moving && (after.mtime(), after.mtime_nsec()) != (meta.mtime(), meta.mtime_nsec()))
+    {
         return Err(Failure::Metadata);
     }
-    Ok(())
+    Ok((
+        Access::new(&after, &Attributes::new()),
+        Stamp::from_metadata(&after),
+    ))
 }
