@@ -422,26 +422,39 @@ impl Traversal<'_> {
         Ok(())
     }
 
-    fn finish_links(&self, journal: &mut Manifest, root: &Path) -> Result<(), Failure> {
+    fn finish_links(&mut self, journal: &mut Manifest, root: &Path) -> Result<(), Failure> {
         if self.links.is_empty() {
             return Ok(());
         }
-        for entry in &mut journal.entries {
+        for group in self.links.values_mut() {
             self.control.check()?;
-            let Some(group) = self.links.get(&(entry.source.device, entry.source.inode)) else {
-                continue;
-            };
             if self.moving && group.expected != group.count {
                 return Err(Failure::Metadata);
             }
-            let path = resolve(root, &entry.relative);
-            let meta = fs::symlink_metadata(&path)?;
+            // Creating an alias changes ctime. An edit that restores mtime
+            // could otherwise be mistaken for our own link operation. Check
+            // the bytes once per inode before accepting its final generation.
+            let meta = fs::symlink_metadata(&group.first)?;
             let actual = Stamp::from_metadata(&meta);
-            if !group.stamp.same_after_rename(actual) || meta.nlink() != group.count {
+            if !group.stamp.same_after_rename(actual)
+                || meta.nlink() != group.count
+                || (group.count == 1 && actual != group.stamp)
+            {
                 return Err(Failure::Changed);
             }
-            // Each additional hard link legitimately changes inode ctime.
-            entry.copy = actual;
+            let mut file = open_input(&group.first, actual)?.take(actual.length.saturating_add(1));
+            if read_digest(&mut file, self.control, &mut self.buffer)? != group.hash {
+                return Err(Failure::Verification);
+            }
+            actual.verify(&group.first)?;
+            group.stamp = actual;
+        }
+        for entry in &mut journal.entries {
+            self.control.check()?;
+            if let Some(group) = self.links.get(&(entry.source.device, entry.source.inode)) {
+                group.stamp.verify(&resolve(root, &entry.relative))?;
+                entry.copy = group.stamp;
+            }
         }
         Ok(())
     }

@@ -520,3 +520,105 @@ fn cancellation_crossing_a_verification_batch_leaves_no_final_or_partial_copy() 
         assert_eq!(fs::read(source.join(i.to_string())).unwrap(), [i]);
     }
 }
+
+// Both inputs have multiple names. The first distinct file has already
+// passed readback when the progress callback sees the second one's bytes.
+// Directory iteration order does not matter.
+fn changed_staged_link(operation: Operation, external: bool) {
+    let d = tempdir().unwrap();
+    let src = d.path().join("source");
+    let dst = d.path().join("target");
+    fs::create_dir(&src).unwrap();
+    for name in ["a", "b"] {
+        fs::write(src.join(name), b"safe").unwrap();
+        let parent = if external { d.path() } else { src.as_path() };
+        fs::hard_link(src.join(name), parent.join(format!("{name}-link"))).unwrap();
+    }
+    let mut request = Transfer::new(&src, &dst, operation);
+    if operation == Operation::Move {
+        fs::write(&dst, b"previous").unwrap();
+        request = request.with(Collision::Replace(Stamp::read(&dst).unwrap()));
+    }
+    let mut original = None;
+    let mut changed = false;
+    let result = request.run_observed(&Control::default(), |count| match count {
+        4 => {
+            let items: Vec<_> = fs::read_dir(stage_in(d.path()).join("payload"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(items.len(), 1);
+            original = Some(items[0].clone());
+        }
+        8 => {
+            let name = original.take().unwrap();
+            let before = fs::symlink_metadata(&name).unwrap();
+            let mut w = fs::OpenOptions::new().write(true).open(&name).unwrap();
+            w.write_all(b"edit").unwrap();
+            w.set_modified(before.modified().unwrap()).unwrap();
+            let after = w.metadata().unwrap();
+            assert_eq!(before.ino(), after.ino());
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert_eq!(fs::read(name).unwrap(), b"edit");
+            changed = true;
+        }
+        _ => panic!("unexpected copy position"),
+    });
+    assert!(changed);
+    for name in ["a", "b"] {
+        assert_eq!(fs::read(src.join(name)).unwrap(), b"safe");
+        assert_eq!(fs::metadata(src.join(name)).unwrap().nlink(), 2);
+    }
+    assert!(
+        matches!(result, Err(Failure::Verification | Failure::Changed)),
+        "accepted or published a changed staged file: {result:?}"
+    );
+    assert!(!fs::read_dir(d.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".sky-harbor-part-")
+    }));
+    if operation == Operation::Move {
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+    } else {
+        assert!(!dst.exists());
+    }
+}
+
+#[test]
+fn staged_link_edit_cannot_be_accepted_as_an_alias_update() {
+    changed_staged_link(Operation::Copy, false);
+}
+
+#[test]
+fn staged_link_edit_cannot_replace_a_confirmed_target() {
+    changed_staged_link(Operation::Move, false);
+}
+
+#[test]
+fn staged_link_edit_is_checked_even_with_no_copied_alias() {
+    changed_staged_link(Operation::Copy, true);
+}
+
+#[test]
+fn copying_one_name_of_an_unchanged_file_keeps_the_original_links() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let alias = root.path().join("other");
+    let output = root.path().join("copy");
+    fs::write(&source, b"same bytes").unwrap();
+    fs::hard_link(&source, &alias).unwrap();
+    let before = Stamp::read(&source).unwrap();
+    let result = Transfer::new(&source, &output, Operation::Copy)
+        .run(&Control::default())
+        .unwrap();
+    assert!(matches!(result, Outcome::Done(_)));
+    assert_eq!(Stamp::read(&source).unwrap(), before);
+    assert_eq!(Stamp::read(&alias).unwrap(), before);
+    assert_eq!(fs::read(&output).unwrap(), b"same bytes");
+    assert_eq!(fs::metadata(&output).unwrap().nlink(), 1);
+    assert_ne!(fs::metadata(&output).unwrap().ino(), before.inode);
+}
