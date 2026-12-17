@@ -1,0 +1,713 @@
+mod watch;
+use super::{Desktop, pane::PaneUi, widgets::*};
+use gtk::{
+    gio,
+    glib::{self, BoxedAnyObject},
+    prelude::*,
+};
+use sky_harbor::{
+    catalog::{
+        Catalog,
+        scan::{self, Filter, Item, Kind},
+    },
+    fs_ops::{
+        Control, DirectoryId,
+        trash::{Entry, Trash},
+    },
+    navigation::{Place, Selection, Tab, Target, View},
+};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{self, SyncSender, TryRecvError},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(super) struct FileRow {
+    pub item: Item,
+    pub trash: Option<Entry>,
+    order: String,
+}
+impl FileRow {
+    pub(super) fn new(item: Item, trash: Option<Entry>) -> Self {
+        let order = item.name.to_lowercase();
+        Self { item, trash, order }
+    }
+}
+
+enum ResultPart {
+    Directory(DirectoryId, Option<std::os::fd::OwnedFd>),
+    Items(Vec<FileRow>),
+    Done(Result<usize, String>),
+}
+fn read(
+    tab: Tab,
+    catalog: Catalog,
+    trash: Trash,
+    control: &Control,
+    sink: &SyncSender<ResultPart>,
+) -> Result<usize, String> {
+    let look = catalog.lookup();
+    let mut failures = 0;
+    let send = |batch: Vec<FileRow>| {
+        !control.is_cancelled() && sink.send(ResultPart::Items(batch)).is_ok()
+    };
+    let mut batch = Vec::new();
+    match tab.place {
+        Place::Directory { path, .. } => {
+            let id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
+            let watch = tab
+                .query
+                .is_empty()
+                .then(|| watch::open(&path).ok())
+                .flatten();
+            id.verify(&path).map_err(|e| e.to_string())?;
+            if sink.send(ResultPart::Directory(id, watch)).is_err() {
+                return Err("已停止读取".into());
+            }
+            let filter = Filter {
+                text: tab.query.clone(),
+                tag: None,
+                hidden: tab.show_hidden,
+                recursive: !tab.query.is_empty(),
+            };
+            let stats = scan::scan(&path, &filter, &catalog, control, |items| {
+                send(items.into_iter().map(|i| FileRow::new(i, None)).collect())
+            })
+            .map_err(|e| e.to_string())?;
+            id.verify(&path).map_err(|e| e.to_string())?;
+            return Ok(stats.inaccessible);
+        }
+        Place::Label(id) => {
+            for path in catalog.paths(id) {
+                if path.starts_with(trash.root()) {
+                    continue;
+                }
+                if control.is_cancelled() {
+                    break;
+                }
+                match Item::read(path.to_owned(), &look) {
+                    Ok(item) if item.tags.iter().any(|tag| tag.id == id) => {
+                        batch.push(FileRow::new(item, None))
+                    }
+                    Ok(_) => failures += 1,
+                    Err(_) => failures += 1,
+                }
+                if batch.len() >= 128 && !send(std::mem::take(&mut batch)) {
+                    break;
+                }
+            }
+        }
+        Place::Trash => {
+            for entry in trash.entries().map_err(|e| e.to_string())? {
+                if control.is_cancelled() {
+                    break;
+                }
+                match Item::read(entry.payload.clone(), &look) {
+                    Ok(mut item) => {
+                        item.name =
+                            scan::display_name(entry.original.file_name().unwrap_or_default());
+                        batch.push(FileRow::new(item, Some(entry)))
+                    }
+                    Err(_) => failures += 1,
+                }
+                if batch.len() >= 128 && !send(std::mem::take(&mut batch)) {
+                    break;
+                }
+            }
+        }
+        Place::Home => (),
+    }
+    if !batch.is_empty() {
+        send(batch);
+    }
+    Ok(failures)
+}
+fn item_at(model: &gtk::MultiSelection, pos: u32) -> Option<FileRow> {
+    let boxed = model.item(pos)?.downcast::<BoxedAnyObject>().ok()?;
+    Some(boxed.borrow::<FileRow>().clone())
+}
+pub(super) fn selected(model: &gtk::MultiSelection) -> Vec<FileRow> {
+    let bits = model.selection();
+    (0..bits.size() as u32)
+        .filter_map(|i| item_at(model, bits.nth(i)))
+        .collect()
+}
+fn selected_stamps(model: &gtk::MultiSelection) -> Selection {
+    let bits = model.selection();
+    (0..bits.size() as u32)
+        .filter_map(|i| {
+            let obj = model.item(bits.nth(i))?.downcast::<BoxedAnyObject>().ok()?;
+            let row = obj.borrow::<FileRow>();
+            Some((row.item.path.clone(), row.item.stamp))
+        })
+        .collect()
+}
+fn size(value: &FileRow) -> String {
+    match value.item.kind {
+        Kind::Directory => "文件夹".to_owned(),
+        Kind::Symlink => "链接".to_owned(),
+        Kind::File => bytes(value.item.stamp.length),
+        Kind::Other => "特殊文件".into(),
+    }
+}
+fn modified(value: i64) -> String {
+    chrono::DateTime::from_timestamp(value, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d  %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
+fn factory(
+    tiles: bool,
+    original: bool,
+    compact: bool,
+    date_header: gtk::Label,
+    weak: std::rc::Weak<Desktop>,
+    target: Target,
+) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let binding_app = weak.clone();
+    factory.connect_setup(move |_, obj| {
+        let li = obj
+            .downcast_ref::<gtk::ListItem>()
+            .expect("factory supplies a list item");
+        let line = if tiles { column(7) } else { row(11) };
+        line.add_css_class(if tiles { "file-tile" } else { "file-row" });
+        let img = icon("text-x-generic-symbolic", if tiles { 50 } else { 21 });
+        line.append(&img);
+        let text = column(2);
+        let name = short("", "file-name");
+        if tiles {
+            name.set_xalign(0.5);
+            name.set_max_width_chars(16);
+            name.set_width_chars(13)
+        }
+        text.append(&name);
+        if original {
+            let path = short("", "small");
+            path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            if tiles {
+                path.set_xalign(0.5);
+                path.set_max_width_chars(16)
+            }
+            text.append(&path)
+        }
+        line.append(&text);
+        let tags = label("", "tags");
+        tags.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        tags.set_max_width_chars(if tiles || compact { 12 } else { 24 });
+        if tiles {
+            tags.set_xalign(0.5)
+        }
+        line.append(&tags);
+        if !tiles {
+            if !compact {
+                let date = label("", "file-detail");
+                date.set_width_request(166);
+                date_header
+                    .bind_property("visible", &date, "visible")
+                    .sync_create()
+                    .build();
+                line.append(&date);
+            }
+            let size = label("", "file-detail");
+            size.set_width_request(88);
+            size.set_xalign(1.0);
+            line.append(&size);
+        }
+        let context = gtk::GestureClick::new();
+        context.set_button(3);
+        let row_ref = li.downgrade();
+        let app = weak.clone();
+        context.connect_pressed(move |press, _, x, y| {
+            let (Some(app), Some(item), Some(anchor)) =
+                (app.upgrade(), row_ref.upgrade(), press.widget())
+            else {
+                return;
+            };
+            let Some(p) = app.pane_ui(target.window, target.pane) else {
+                return;
+            };
+            let Some(selection) = p.selection.borrow().clone() else {
+                return;
+            };
+            let i = item.position();
+            if i >= selection.n_items() {
+                return;
+            }
+            if !selection.is_selected(i) {
+                selection.select_item(i, true);
+            }
+            press.set_state(gtk::EventSequenceState::Claimed);
+            app.context_menu(target, &anchor, x, y);
+        });
+        line.add_controller(context);
+        if let Some(d) = weak.upgrade() {
+            d.drag_item(&line, li, target)
+        }
+        li.set_child(Some(&line));
+    });
+    factory.connect_bind(move |_, obj| {
+        let Some(li) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(boxed) = li.item().and_downcast::<BoxedAnyObject>() else {
+            return;
+        };
+        let value = boxed.borrow::<FileRow>();
+        let f = &value.item;
+        let Some(line) = li.child() else { return };
+        let Some(img) = line.first_child().and_downcast::<gtk::Image>() else {
+            return;
+        };
+        let Some(text) = img.next_sibling() else {
+            return;
+        };
+        let Some(name) = text.first_child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        let Some(tags) = text.next_sibling().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        name.set_text(&f.name);
+        let location = value.trash.as_ref().map(|t| &t.original).unwrap_or(&f.path);
+        line.set_tooltip_text(Some(&printable(location)));
+        if original && let Some(path) = name.next_sibling().and_downcast::<gtk::Label>() {
+            path.set_text(&location.parent().map(printable).unwrap_or_default());
+        }
+        let folder = f.kind == Kind::Directory;
+        img.set_icon_name(Some(if f.kind == Kind::Symlink {
+            "insert-link-symbolic"
+        } else {
+            icon_for(&f.path, folder)
+        }));
+        if f.kind == Kind::File
+            && value.trash.is_none()
+            && let Some(d) = binding_app.upgrade()
+            && let Some(p) = d.pane_ui(target.window, target.pane)
+        {
+            d.bind_thumbnail(f, li, &boxed, &img, &p);
+        }
+        if folder {
+            img.add_css_class("folder")
+        } else {
+            img.remove_css_class("folder")
+        }
+        tags.set_visible(!f.tags.is_empty());
+        if !f.tags.is_empty() {
+            let content = f
+                .tags
+                .iter()
+                .map(|t| {
+                    format!(
+                        "<span foreground=\"{}\">●</span> {}",
+                        t.color.hex(),
+                        glib::markup_escape_text(&t.name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("   ");
+            tags.set_markup(&content);
+            tags.set_tooltip_markup(Some(&content));
+        }
+        if !tiles {
+            if let Some(l) = line.last_child().and_downcast::<gtk::Label>() {
+                l.set_text(&size(&value))
+            }
+            if !compact && let Some(date) = tags.next_sibling().and_downcast::<gtk::Label>() {
+                date.set_text(&modified(f.modified))
+            }
+        }
+    });
+    factory
+}
+fn sort() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|left, right| {
+        let a = left
+            .downcast_ref::<BoxedAnyObject>()
+            .unwrap()
+            .borrow::<FileRow>();
+        let b = right
+            .downcast_ref::<BoxedAnyObject>()
+            .unwrap()
+            .borrow::<FileRow>();
+        (a.item.kind != Kind::Directory, &a.order, &a.item.path)
+            .cmp(&(b.item.kind != Kind::Directory, &b.order, &b.item.path))
+            .into()
+    })
+}
+fn reveal(view: &gtk::Widget, pos: u32, focus: bool) {
+    let flags = if focus {
+        gtk::ListScrollFlags::FOCUS
+    } else {
+        gtk::ListScrollFlags::NONE
+    };
+    if let Some(list) = view.downcast_ref::<gtk::ListView>() {
+        list.scroll_to(pos, flags, None)
+    }
+    if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
+        grid.scroll_to(pos, flags, None)
+    }
+}
+fn stats(ui: &PaneUi, selection: &gtk::MultiSelection, miss: usize) {
+    let count = selection.n_items();
+    let chosen = selection.selection().size();
+    let mut text = format!("{count} 项");
+    if chosen > 0 {
+        text.push_str(&format!("    ·    已选 {chosen} 项"))
+    }
+    if miss > 0 {
+        text.push_str(&format!("    ·    {miss} 项不可访问"))
+    }
+    ui.status.set_text(&text);
+}
+
+// A new Wayland window can paint at its requested size before the compositor
+// tiles it. Read immediately, but don't expose clickable rows at the temporary
+// coordinates. Already mapped panes can replace their contents straight away.
+fn initial_layout(ui: &PaneUi) -> impl Fn() -> bool + use<> {
+    let ready = Rc::new(Cell::new(ui.root.is_mapped()));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    if !ready.get() {
+        let settled = ready.clone();
+        let last = Cell::new(None);
+        ui.root.add_tick_callback(move |widget, _| {
+            let size = (widget.width(), widget.height());
+            let stable = last.replace(Some(size)) == Some(size);
+            if (size.0 > 0 && size.1 > 0 && stable) || Instant::now() >= deadline {
+                settled.set(true);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    // A hidden window may not receive frame ticks. Don't strand its reader.
+    move || ready.get() || Instant::now() >= deadline
+}
+
+impl Desktop {
+    pub(super) fn listing(&self, target: Target, mut tab: Tab, ui: &Rc<PaneUi>) {
+        let original = !tab.query.is_empty() || !matches!(tab.place, Place::Directory { .. });
+        let compact = ui.root.has_css_class("compact");
+        let tiles = tab.view == View::Icons;
+        let store = gio::ListStore::new::<BoxedAnyObject>();
+        let sorted = gtk::SortListModel::new(Some(store.clone()), Some(sort()));
+        let selection = gtk::MultiSelection::new(Some(sorted));
+        // List widgets can be reused for different files. Invalidate a pending
+        // pane hit on every mutation, including changes from the live watcher.
+        let pending = ui.pending_row.clone();
+        selection.connect_items_changed(move |_, _, _, _| {
+            pending.take();
+        });
+        let date_header = label("修改时间", "small");
+        // A new model must not briefly force a narrow window to reserve
+        // space for a date column before the viewport has been measured.
+        date_header.set_visible(false);
+        let fac = factory(
+            tiles,
+            original,
+            compact,
+            date_header.clone(),
+            self.weak.clone(),
+            target,
+        );
+        let weak = self.weak.clone();
+        let sel = selection.downgrade();
+        let activate = move |pos| {
+            if let (Some(d), Some(model)) = (weak.upgrade(), sel.upgrade())
+                && let Some(value) = item_at(&model, pos)
+            {
+                d.open_item(target, &value)
+            }
+        };
+        let view: gtk::Widget = if tiles {
+            let grid = gtk::GridView::new(Some(selection.clone()), Some(fac));
+            grid.set_min_columns(1);
+            grid.set_max_columns(12);
+            grid.set_enable_rubberband(true);
+            grid.connect_activate(move |_, pos| activate(pos));
+            grid.upcast()
+        } else {
+            let list = gtk::ListView::new(Some(selection.clone()), Some(fac));
+            list.set_enable_rubberband(true);
+            list.connect_activate(move |_, pos| activate(pos));
+            list.upcast()
+        };
+        view.add_css_class("directory");
+        ui.view.replace(Some(view.clone()));
+        ui.selection.replace(Some(selection.clone()));
+        let area = column(0);
+        if !tiles {
+            let header = row(11);
+            header.add_css_class("table-head");
+            header.append(&short(
+                if original {
+                    "名称与原位置"
+                } else {
+                    "名称   ↑"
+                },
+                "small",
+            ));
+            if !compact {
+                date_header.set_width_request(166);
+                header.append(&date_header)
+            }
+            let l = label("大小", "small");
+            l.set_width_request(88);
+            l.set_xalign(1.0);
+            header.append(&l);
+            area.append(&header)
+        }
+        let scroller = scroll(&view);
+        if !tiles && !compact {
+            scroller.hadjustment().connect_changed(move |adj| {
+                if adj.page_size() > 0.0 {
+                    date_header.set_visible(adj.page_size() >= 675.0);
+                }
+            });
+        }
+        self.watch_viewport(&scroller);
+        area.append(&scroller);
+        ui.content(&placeholder(if tab.query.is_empty() {
+            "正在读取…"
+        } else {
+            "正在搜索…"
+        }));
+        ui.busy.start();
+        let generation = ui.serial.get();
+        let changed = Rc::new(Cell::new(false));
+        let scrolled = Rc::new(Cell::new(false));
+        let interaction = gtk::EventControllerLegacy::new();
+        interaction.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let input = scrolled.clone();
+        interaction.connect_event(move |_, event| {
+            use gtk::gdk::EventType as Event;
+            if matches!(
+                event.event_type(),
+                Event::Scroll | Event::ButtonPress | Event::TouchBegin | Event::KeyPress
+            ) {
+                input.set(true);
+            }
+            glib::Propagation::Proceed
+        });
+        scroller.add_controller(interaction);
+        let binding = Rc::new(Cell::new(false));
+        let misses = Rc::new(Cell::new(0));
+        {
+            let weak = self.weak.clone();
+            let panel = Rc::downgrade(ui);
+            let changed = changed.clone();
+            let binding = binding.clone();
+            let misses = misses.clone();
+            selection.connect_selection_changed(move |model, _, _| {
+                let (Some(d), Some(p)) = (weak.upgrade(), panel.upgrade()) else {
+                    return;
+                };
+                if p.serial.get() != generation || binding.get() {
+                    return;
+                }
+                p.selection_revision
+                    .set(p.selection_revision.get().wrapping_add(1));
+                changed.set(true);
+                stats(&p, model, misses.get());
+                let selected = selected_stamps(model);
+                if let Some(tab) = d.browser.borrow_mut().tab_mut(target) {
+                    tab.selected = selected;
+                }
+            });
+        }
+        let (tx, rx) = mpsc::sync_channel(6);
+        let task = ui.task.borrow().clone();
+        let catalog = self.catalog.borrow().clone();
+        let trash = self.trash.clone();
+        let wanted = std::mem::take(&mut tab.selected);
+        let searching = !tab.query.is_empty();
+        let place = tab.place.clone();
+        let hidden = tab.show_hidden;
+        let mut watch = None;
+        let empty = match tab.place {
+            Place::Trash => "回收站是空的",
+            Place::Label(_) => "没有匹配此标签的项目",
+            _ if searching => "没有找到匹配项",
+            _ => "文件夹是空的",
+        };
+        self.reader.schedule(move || {
+            let result = read(tab, catalog, trash, &task, &tx);
+            let _ = tx.send(ResultPart::Done(result));
+        });
+        let weak = self.weak.clone();
+        let panel = Rc::downgrade(ui);
+        let mut started = false;
+        let laid_out = initial_layout(ui);
+        glib::timeout_add_local(Duration::from_millis(8), move || {
+            let (Some(d), Some(p)) = (weak.upgrade(), panel.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            if p.serial.get() != generation {
+                return glib::ControlFlow::Break;
+            }
+            // Do not replace the placeholder or reorder a pressed row mid-gesture.
+            if (!started && !laid_out()) || p.holding_row() {
+                return glib::ControlFlow::Continue;
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(6) {
+                match rx.try_recv() {
+                    Ok(ResultPart::Directory(id, fd)) => {
+                        p.directory.set(Some(id));
+                        watch = fd;
+                    }
+                    Ok(ResultPart::Items(rows)) => {
+                        let batch: Vec<_> = rows.into_iter().map(BoxedAnyObject::new).collect();
+                        binding.set(true);
+                        store.extend_from_slice(&batch);
+                        binding.set(false);
+                        if !started {
+                            started = true;
+                            p.content(&area);
+                            if d.target(target.window) == Some(target) && p.accepts_list_focus() {
+                                p.focus_files()
+                            }
+                        }
+                        stats(&p, &selection, 0);
+                    }
+                    Ok(ResultPart::Done(Ok(skipped))) => {
+                        p.busy.stop();
+                        misses.set(skipped);
+                        if !started {
+                            p.content(&message(
+                                "folder-open-symbolic",
+                                empty,
+                                if searching {
+                                    "请换一个名称，或按 Esc 返回。"
+                                } else {
+                                    ""
+                                },
+                            ));
+                            if d.target(target.window) == Some(target) && p.accepts_list_focus() {
+                                p.focus_files()
+                            }
+                        }
+                        if started && wanted.is_empty() && !changed.get() && !scrolled.get() {
+                            // A later sorted batch can prepend entries above GTK's
+                            // initial anchor. Start at the first sorted item unless
+                            // the user has already interacted with this view.
+                            reveal(&view, 0, false);
+                        }
+                        if !wanted.is_empty() && !changed.get() {
+                            let mut first = None;
+                            let mut actual = Selection::new();
+                            binding.set(true);
+                            for i in 0..selection.n_items() {
+                                if let Some(obj) =
+                                    selection.item(i).and_downcast::<BoxedAnyObject>()
+                                {
+                                    let item = obj.borrow::<FileRow>();
+                                    if wanted.get(&item.item.path) == Some(&item.item.stamp) {
+                                        if first.is_none() {
+                                            first = Some(i)
+                                        }
+                                        selection.select_item(i, false);
+                                        actual.insert(item.item.path.clone(), item.item.stamp);
+                                    }
+                                }
+                            }
+                            binding.set(false);
+                            if let Some(t) = d.browser.borrow_mut().tab_mut(target) {
+                                t.selected = actual;
+                            }
+                            if let Some(i) = first
+                                && !scrolled.get()
+                            {
+                                reveal(
+                                    &view,
+                                    i,
+                                    d.target(target.window) == Some(target)
+                                        && p.accepts_list_focus(),
+                                )
+                            }
+                        }
+                        stats(&p, &selection, skipped);
+                        if let Some(fd) = watch.take() {
+                            watch::Live {
+                                desktop: weak.clone(),
+                                panel: panel.clone(),
+                                target,
+                                generation,
+                                place: place.clone(),
+                                hidden,
+                                store: store.clone(),
+                                area: area.clone(),
+                                skipped,
+                            }
+                            .start(fd)
+                        } else if !searching && place.path().is_some() {
+                            p.status.set_text(&format!(
+                                "{}  ·  无法自动更新，请按 F5",
+                                p.status.text()
+                            ));
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(ResultPart::Done(Err(e))) => {
+                        p.directory.set(None);
+                        p.selection.take();
+                        p.view.take();
+                        p.busy.stop();
+                        p.content(&message("dialog-warning-symbolic", "无法打开此位置", &e));
+                        p.status.set_text("读取失败");
+                        return glib::ControlFlow::Break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        p.busy.stop();
+                        p.status.set_text("读取已停止");
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    pub(super) fn open_item(&self, t: Target, row: &FileRow) {
+        if row.trash.is_some() {
+            self.alert(t.window, "请先从回收站恢复此项");
+            return;
+        }
+        self.focus_pane(t.window, t.pane);
+        let path = row.item.path.clone();
+        let stamp = row.item.stamp;
+        self.worker(
+            move || {
+                if sky_harbor::fs_ops::Stamp::read(&path).ok() != Some(stamp) {
+                    return None;
+                }
+                if path.is_dir() {
+                    return path.canonicalize().ok().map(|p| (true, p));
+                }
+                if path.is_file() {
+                    return Some((false, path));
+                }
+                None
+            },
+            move |d, res: Option<(bool, PathBuf)>| {
+                if d.target(t.window) != Some(t) {
+                    return;
+                }
+                match res {
+                    Some((true, p)) => {
+                        let place = d.inventory.borrow().folder(p);
+                        d.visit(t.window, place)
+                    }
+                    Some((false, p)) => d.launch(t.window, &gio::File::for_path(p).uri()),
+                    None => d.alert(t.window, "此项已变化、不可打开或链接失效"),
+                }
+            },
+        );
+    }
+}

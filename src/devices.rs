@@ -1,0 +1,371 @@
+//! Enumerate real block volumes and their current mount points.
+//! No formatting, raw device access, privilege escalation or forced unmount.
+use crate::{
+    fs_ops::Control,
+    navigation::{Place, VolumeRef},
+    process,
+};
+use serde::Deserialize;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    pub device: PathBuf,
+    pub drive: PathBuf,
+    pub name: String,
+    pub uuid: Option<String>,
+    pub fs_type: String,
+    pub mount: Option<PathBuf>,
+    pub removable: bool,
+    pub readonly: bool,
+    pub total: u64,
+    pub available: Option<u64>,
+    pub serial: Option<String>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub volumes: Vec<Volume>,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    blockdevices: Vec<Block>,
+}
+#[derive(Deserialize)]
+struct Block {
+    path: PathBuf,
+    #[serde(rename = "type")]
+    kind: String,
+    label: Option<String>,
+    uuid: Option<String>,
+    fstype: Option<String>,
+    serial: Option<String>,
+    model: Option<String>,
+    tran: Option<String>,
+    #[serde(default)]
+    mountpoints: Vec<Option<PathBuf>>,
+    #[serde(default)]
+    children: Vec<Block>,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    rm: bool,
+    #[serde(default)]
+    ro: bool,
+    #[serde(default)]
+    hotplug: bool,
+}
+
+fn space(path: &Path) -> Option<(u64, u64)> {
+    let s = rustix::fs::statvfs(path).ok()?;
+    let unit = s.f_frsize;
+    Some((
+        unit.saturating_mul(s.f_blocks),
+        unit.saturating_mul(s.f_bavail),
+    ))
+}
+
+fn useful(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+}
+
+impl Inventory {
+    pub fn discover() -> io::Result<Self> {
+        let out=process::run(Command::new("/usr/bin/lsblk").env("LC_ALL","C").args(["--json","--bytes","--output",
+            "NAME,PATH,TYPE,PKNAME,LABEL,UUID,FSTYPE,MOUNTPOINTS,MODEL,SIZE,TRAN,RM,RO,HOTPLUG,SERIAL"]),
+            &Control::default(),Duration::from_secs(5),4*1024*1024)?;
+        let mut result = Self::parse(&out)?;
+        for volume in &mut result.volumes {
+            if let Some((total, available)) = volume.mount.as_deref().and_then(space) {
+                volume.total = total;
+                volume.available = Some(available);
+            }
+        }
+        if !result
+            .volumes
+            .iter()
+            .any(|v| v.mount.as_deref() == Some(Path::new("/")))
+            && let Some((total, available)) = space(Path::new("/"))
+        {
+            result.volumes.insert(
+                0,
+                Volume {
+                    device: PathBuf::new(),
+                    drive: PathBuf::new(),
+                    name: "根目录".into(),
+                    uuid: None,
+                    fs_type: String::new(),
+                    mount: Some("/".into()),
+                    removable: false,
+                    readonly: false,
+                    total,
+                    available: Some(available),
+                    serial: None,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let report: Report = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+        let mut result = Self::default();
+        for node in &report.blockdevices {
+            if matches!(node.kind.as_str(), "loop" | "rom" | "zram") {
+                continue;
+            }
+            result.collect(node, node, false);
+        }
+        result.volumes.sort_by_key(|v| {
+            (
+                v.removable,
+                v.mount.as_deref() != Some(Path::new("/")),
+                v.name.to_lowercase(),
+            )
+        });
+        result.volumes.dedup_by(|a, b| a.device == b.device);
+        Ok(result)
+    }
+    fn collect(&mut self, root: &Block, node: &Block, external: bool) {
+        let removable = external || node.rm || node.hotplug || node.tran.as_deref() == Some("usb");
+        if let Some(fs_type) = useful(&node.fstype)
+            && !matches!(
+                fs_type.as_str(),
+                "swap" | "crypto_LUKS" | "LVM2_member" | "linux_raid_member"
+            )
+        {
+            let mount = node
+                .mountpoints
+                .iter()
+                .flatten()
+                .filter(|p| p.is_absolute())
+                .min_by_key(|p| p.components().count())
+                .cloned();
+            if node.path.starts_with("/dev")
+                && (removable || mount.is_some() || node.kind == "part")
+            {
+                let name = useful(&node.label)
+                    .or_else(|| useful(&root.model))
+                    .unwrap_or_else(|| node.path.to_string_lossy().into_owned());
+                self.volumes.push(Volume {
+                    device: node.path.clone(),
+                    drive: root.path.clone(),
+                    name,
+                    uuid: useful(&node.uuid),
+                    fs_type,
+                    mount,
+                    removable,
+                    readonly: node.ro,
+                    total: node.size,
+                    available: None,
+                    serial: useful(&root.serial),
+                });
+            }
+        }
+        for child in &node.children {
+            self.collect(root, child, removable)
+        }
+    }
+
+    /// Longest enclosing mount wins. Removable locations always carry a guard.
+    pub fn folder(&self, path: impl Into<PathBuf>) -> Place {
+        let path = path.into();
+        let volume = self
+            .volumes
+            .iter()
+            .filter_map(|v| {
+                let root = v.mount.as_ref()?;
+                if !path.starts_with(root) {
+                    return None;
+                }
+                Some((root, v))
+            })
+            .max_by_key(|(root, _)| root.components().count())
+            .and_then(|(root, v)| {
+                if root == Path::new("/") {
+                    return None;
+                }
+                Some(VolumeRef {
+                    uuid: v.uuid.clone().unwrap_or_else(|| "unidentified".into()),
+                    root: root.clone(),
+                })
+            });
+        Place::Directory { path, volume }
+    }
+
+    pub fn online(&self, place: &Place) -> bool {
+        let Place::Directory { path, volume } = place else {
+            return true;
+        };
+        // An old local tab must not silently switch to a newly mounted
+        // volume covering that path, even when the tab had no UUID.
+        if self.folder(path) != *place {
+            return false;
+        }
+        let Some(v) = volume else { return true };
+        if !self.unambiguous(&v.uuid) {
+            return false;
+        }
+        // More than one filesystem can be stacked at the same mountpoint.
+        self.volumes
+            .iter()
+            .filter(|record| record.mount.as_ref() == Some(&v.root))
+            .count()
+            == 1
+    }
+    fn unambiguous(&self, uuid: &str) -> bool {
+        !uuid.is_empty()
+            && uuid != "unidentified"
+            && self
+                .volumes
+                .iter()
+                .filter(|v| v.uuid.as_deref() == Some(uuid))
+                .count()
+                == 1
+    }
+    pub fn can_manage(&self, volume: &Volume) -> bool {
+        const SYSTEM: &[&str] = &[
+            "/",
+            "/boot",
+            "/boot/efi",
+            "/efi",
+            "/usr",
+            "/var",
+            "/home",
+            "/etc",
+            "/run",
+        ];
+        volume.removable
+            && volume.uuid.as_ref().is_some_and(|u| self.unambiguous(u))
+            && !self.volumes.iter().any(|v| {
+                let shared_mount =
+                    volume.mount.is_some() && volume.mount == v.mount && volume.device != v.device;
+                let system = v.drive == volume.drive
+                    && v.mount
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .is_some_and(|root| SYSTEM.contains(&root));
+                shared_mount || system
+            })
+    }
+    fn exact(&self, expected: &Volume) -> io::Result<&Volume> {
+        self.volumes
+            .iter()
+            .find(|v| {
+                self.can_manage(v)
+                    && v.device == expected.device
+                    && v.drive == expected.drive
+                    && v.uuid.is_some()
+                    && v.uuid == expected.uuid
+                    && v.serial == expected.serial
+                    && v.mount == expected.mount
+            })
+            .ok_or_else(|| io::Error::other("卷已变化或无法核对身份，请刷新设备"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Mount,
+    Eject,
+}
+#[derive(Clone, Debug)]
+pub enum DeviceResult {
+    Mounted(PathBuf),
+    SafeToRemove,
+    UnmountedOnly,
+}
+
+fn request(op: &str, node: &Path) -> io::Result<()> {
+    if !node.starts_with("/dev") || node.components().count() != 3 {
+        return Err(io::Error::other("无法确认设备节点"));
+    }
+    process::run(
+        Command::new("/usr/bin/udisksctl")
+            .args([op, "--no-user-interaction", "--block-device"])
+            .arg(node),
+        &Control::default(),
+        Duration::from_secs(25),
+        64 * 1024,
+    )
+    .map(|_| ())
+}
+
+/// An occupied filesystem must refuse eject. Never issue force, lazy or detach on error.
+pub fn operate(expected: &Volume, action: Action) -> io::Result<DeviceResult> {
+    let now = Inventory::discover()?;
+    let v = now.exact(expected)?;
+    match action {
+        Action::Mount => {
+            if let Some(root) = &v.mount {
+                return Ok(DeviceResult::Mounted(root.clone()));
+            }
+            request("mount", &v.device)?;
+            let after = Inventory::discover()?;
+            let root = after
+                .volumes
+                .iter()
+                .find(|n| n.device == v.device && n.uuid == v.uuid && n.serial == v.serial)
+                .and_then(|n| n.mount.clone())
+                .ok_or_else(|| io::Error::other("已发送请求，尚未确认挂载点"))?;
+            Ok(DeviceResult::Mounted(root))
+        }
+        Action::Eject => {
+            if now
+                .volumes
+                .iter()
+                .any(|n| n.drive == v.drive && n.device != v.device && n.mount.is_some())
+            {
+                return Err(io::Error::other("同一设备还有已挂载的卷，请先关闭并卸载"));
+            }
+            if v.mount.is_some() {
+                request("unmount", &v.device).map_err(|_| {
+                    io::Error::other("设备正忙或没有卸载权限，请关闭正在使用它的文件后重试")
+                })?
+            }
+            let after = Inventory::discover()?;
+            if after
+                .volumes
+                .iter()
+                .any(|n| n.drive == v.drive && n.mount.is_some())
+            {
+                return Err(io::Error::other("设备仍有已挂载卷"));
+            }
+            if !after.volumes.iter().any(|n| {
+                n.device == v.device
+                    && n.drive == v.drive
+                    && n.uuid == v.uuid
+                    && n.serial == v.serial
+                    && after.can_manage(n)
+            }) {
+                return Ok(DeviceResult::UnmountedOnly);
+            }
+            match request("power-off", &v.drive) {
+                Ok(()) => Ok(DeviceResult::SafeToRemove),
+                Err(_) => Ok(DeviceResult::UnmountedOnly),
+            }
+        }
+    }
+}
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64;
+    let mut level = 0;
+    while size >= 1024.0 && level + 1 < UNITS.len() {
+        size /= 1024.0;
+        level += 1
+    }
+    format!("{size:.1} {}", UNITS[level])
+}

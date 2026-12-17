@@ -1,0 +1,247 @@
+//! Keep kernel references to both parents until the operation returns.
+//! A path replaced after validation cannot redirect staging or its cleanup.
+use super::{Failure, Stamp, child, sync_directory};
+use rustix::fs::{
+    AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags, mkdirat, openat2, statx, unlinkat,
+};
+use std::{
+    fs::{self, File},
+    io,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
+
+const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryId {
+    device: u64,
+    inode: u64,
+    mount: u64,
+    birth: Option<(i64, u32)>,
+}
+impl DirectoryId {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let file = File::from(openat2(
+            CWD,
+            path,
+            DIR_FLAGS,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        Self::from_fd(&file)
+    }
+    pub(crate) fn from_fd(file: &File) -> io::Result<Self> {
+        let stamp = Stamp::from_metadata(&file.metadata()?);
+        let x = statx(
+            file,
+            "",
+            AtFlags::EMPTY_PATH,
+            StatxFlags::MNT_ID | StatxFlags::BTIME,
+        )?;
+        let mask = StatxFlags::from_bits_retain(x.stx_mask);
+        if !mask.contains(StatxFlags::MNT_ID) {
+            return Err(io::Error::other("无法核对挂载身份"));
+        }
+        Ok(Self {
+            device: stamp.device,
+            inode: stamp.inode,
+            mount: x.stx_mnt_id,
+            birth: mask
+                .contains(StatxFlags::BTIME)
+                .then_some((x.stx_btime.tv_sec, x.stx_btime.tv_nsec)),
+        })
+    }
+    pub fn verify(&self, path: &Path) -> Result<(), Failure> {
+        if Self::read(path).ok() != Some(*self) {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn descriptor(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+pub(super) struct Parent {
+    file: File,
+    path: PathBuf,
+    id: DirectoryId,
+}
+impl Parent {
+    pub fn anchored_path(&self) -> PathBuf {
+        descriptor(&self.file)
+    }
+
+    pub fn open(path: &Path, expected: Option<DirectoryId>) -> Result<Self, Failure> {
+        let file = File::from(
+            openat2(
+                CWD,
+                path,
+                DIR_FLAGS,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(io::Error::from)?,
+        );
+        let id = DirectoryId::from_fd(&file)?;
+        if expected.is_some_and(|old| old != id) {
+            return Err(Failure::Changed);
+        }
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+            id,
+        })
+    }
+    pub fn entry(&self, path: &Path) -> Result<PathBuf, Failure> {
+        child(
+            &self.anchored_path(),
+            path.file_name().ok_or(Failure::InvalidName)?,
+        )
+    }
+    pub fn public(&self, path: &Path) -> Result<PathBuf, Failure> {
+        child(&self.path, path.file_name().ok_or(Failure::InvalidName)?)
+    }
+    pub fn verify(&self) -> Result<(), Failure> {
+        self.id.verify(&self.path)
+    }
+    pub fn device(&self) -> u64 {
+        self.id.device
+    }
+    pub fn sync(&self) -> io::Result<()> {
+        sync_directory(&descriptor(&self.file))
+    }
+}
+
+/// A stage keeps an explicit creation log. Its destructor never recursively
+/// removes a pathname, a recovery copy, or data that arrived from elsewhere.
+pub(super) struct Stage {
+    dir: File,
+    identity: DirectoryId,
+    direct: PathBuf,
+    pub visible: PathBuf,
+    created: Vec<(PathBuf, Stamp, bool)>,
+    retained: bool,
+}
+impl Stage {
+    pub fn new(parent: &Parent, prefix: &str) -> Result<Self, Failure> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| io::Error::other("无法生成安全暂存名"))?;
+        let name = format!("{prefix}{:032x}", u128::from_ne_bytes(random));
+        mkdirat(&parent.file, &name, Mode::RWXU).map_err(io::Error::from)?;
+        let dir = File::from(
+            openat2(
+                &parent.file,
+                &name,
+                DIR_FLAGS,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+            )
+            .map_err(io::Error::from)?,
+        );
+        let direct = descriptor(&parent.file).join(&name);
+        let visible = parent.path.join(&name);
+        let identity = DirectoryId::from_fd(&dir)?;
+        if identity.mount != parent.id.mount {
+            return Err(Failure::Changed);
+        }
+        Ok(Self {
+            dir,
+            identity,
+            direct,
+            visible,
+            created: vec![],
+            retained: false,
+        })
+    }
+    pub fn payload(&self) -> PathBuf {
+        descriptor(&self.dir).join("payload")
+    }
+    /// Pin the immediate parent, not just the retired tree. A newly inserted
+    /// link or mount at any intermediate component must not redirect unlink.
+    pub fn pin_retired(&self, relative: &Path) -> io::Result<(File, PathBuf)> {
+        let item = if relative.as_os_str().is_empty() {
+            PathBuf::from("payload")
+        } else {
+            Path::new("payload").join(relative)
+        };
+        let parent = item
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = File::from(openat2(
+            &self.dir,
+            parent,
+            DIR_FLAGS,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+        )?);
+        let name = item
+            .file_name()
+            .ok_or_else(|| io::Error::other("无效清单"))?;
+        let path = descriptor(&dir).join(name);
+        Ok((dir, path))
+    }
+    pub fn sync(&self) -> io::Result<()> {
+        sync_directory(&descriptor(&self.dir))
+    }
+    pub fn verify(&self) -> Result<(), Failure> {
+        self.identity.verify(&self.visible)
+    }
+    pub fn retain(&mut self) {
+        self.retained = true;
+    }
+    pub fn track(&mut self, path: &Path, stamp: Stamp, directory: bool) -> Result<(), Failure> {
+        let relative = path
+            .strip_prefix(descriptor(&self.dir))
+            .map_err(|_| Failure::Changed)?;
+        self.created.push((relative.to_owned(), stamp, directory));
+        Ok(())
+    }
+    pub fn published(&mut self) {
+        self.created.clear()
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.retained || self.verify().is_err() {
+            return;
+        }
+        for (path, stamp, directory) in self.created.iter().rev() {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let Ok(handle) = openat2(
+                &self.dir,
+                parent,
+                DIR_FLAGS,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+            ) else {
+                continue;
+            };
+            let fd = File::from(handle);
+            if !Stamp::read(descriptor(&fd).join(name)).is_ok_and(|s| s.same_node(*stamp)) {
+                continue;
+            }
+            let _ = unlinkat(
+                &fd,
+                name,
+                if *directory {
+                    AtFlags::REMOVEDIR
+                } else {
+                    AtFlags::empty()
+                },
+            );
+        }
+        if self.verify().is_ok() {
+            let _ = fs::remove_dir(&self.direct);
+        }
+    }
+}

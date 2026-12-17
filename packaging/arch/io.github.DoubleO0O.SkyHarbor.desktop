@@ -1,0 +1,23 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Sky Harbor
+Name[zh_CN]=Sky Harbor 天空之港
+GenericName=File Manager
+GenericName[zh_CN]=文件管理器
+Comment=Browse folders, organize files with labels and preview documents
+Comment[zh_CN]=浏览文件夹、使用彩色标签整理文件、只读预览文档
+Exec=/usr/bin/sky-harbor -- %U
+TryExec=/usr/bin/sky-harbor
+Icon=io.github.DoubleO0O.SkyHarbor
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;tags;storage;
+Keywords[zh_CN]=文件;目录;文件夹;标签;存储;
+StartupNotify=true
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Name[zh_CN]=新建窗口
+Exec=/usr/bin/sky-harbor --new-window

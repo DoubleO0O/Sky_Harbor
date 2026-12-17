@@ -1,0 +1,479 @@
+use sky_harbor::{
+    devices::Inventory,
+    fs_ops::Control,
+    integration::{
+        workspace::{Restore, Snapshot},
+        *,
+    },
+    navigation::{Browser, Place, VolumeRef},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+fn fixture() -> (TempDir, Client, UnixListener) {
+    let dir = TempDir::new().unwrap();
+    let scope = dir.path().join("sky-mirror");
+    fs::create_dir(&scope).unwrap();
+    for d in [dir.path(), &scope] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap()
+    }
+    let sock = scope.join("wayland-lab.harbor-v1.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = Client::for_display(dir.path().to_owned(), "wayland-lab".into()).unwrap();
+    (dir, client, listener)
+}
+fn recv(conn: &mut UnixStream) -> Frame {
+    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut size = [0; 4];
+    conn.read_exact(&mut size).unwrap();
+    let n = u32::from_be_bytes(size) as usize;
+    assert!(n <= FRAME_LIMIT);
+    let mut b = vec![0; n];
+    conn.read_exact(&mut b).unwrap();
+    serde_json::from_slice(&b).unwrap()
+}
+fn send(conn: &mut UnixStream, frame: Frame) {
+    let bytes = serde_json::to_vec(&frame).unwrap();
+    conn.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+    conn.write_all(&bytes).unwrap();
+}
+fn greet(l: &UnixListener, session: &Id, major: u16) -> UnixStream {
+    let mut conn = l.accept().unwrap().0;
+    let Frame::Hello { nonce, .. } = recv(&mut conn) else {
+        panic!()
+    };
+    send(
+        &mut conn,
+        Frame::Welcome {
+            major,
+            minor: 1,
+            nonce,
+            session: session.clone(),
+            capabilities: ["locate".into(), "unknown_future_feature".into()].into(),
+        },
+    );
+    conn
+}
+fn locate() -> Action {
+    Action::Locate {
+        window: "harbor-x".to_owned().try_into().unwrap(),
+        target: Slot::Other,
+        focus: Focus::Preserve,
+    }
+}
+fn reply(session: &Id, request: &Id, status: Status) -> Frame {
+    Frame::Reply {
+        session: session.clone(),
+        request: request.clone(),
+        status,
+        cards: vec![],
+    }
+}
+
+#[test]
+fn protocol_fixture_covers_all_actions_and_has_no_open_ended_input() {
+    let frames: Vec<Frame> = serde_json::from_str(include_str!("fixtures/mirror-v1.json")).unwrap();
+    let mut count = 0;
+    for f in frames {
+        if let Frame::Request { action, .. } = &f {
+            action.validate().unwrap();
+            count += 1
+        }
+        let encoded = serde_json::to_string(&f).unwrap();
+        assert!(!encoded.contains('/'));
+        serde_json::from_str::<Frame>(&encoded).unwrap();
+    }
+    assert_eq!(count, 10);
+    assert!(
+        serde_json::from_str::<Action>(
+            r#"{"op":"cycle","window":"w","direction":"next","command":"do something"}"#
+        )
+        .is_err()
+    );
+    assert!(Handle::try_from("../file".to_owned()).is_err());
+    assert!(Id::try_from("0".repeat(32)).is_err());
+    assert!(
+        Action::Place {
+            window: "w".to_owned().try_into().unwrap(),
+            target: Slot::Index(4),
+            focus: Focus::Take
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(Client::for_display("/tmp".into(), "../outside".into()).is_err())
+}
+
+#[test]
+fn missing_and_nonprivate_endpoints_fail_closed() {
+    let (dir, client, l) = fixture();
+    let cancel = Control::default();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(client.perform(locate(), &cancel), Err(Error::Untrusted));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    drop(l);
+    fs::remove_file(dir.path().join("sky-mirror/wayland-lab.harbor-v1.sock")).unwrap();
+    assert_eq!(client.perform(locate(), &cancel), Err(Error::Unavailable))
+}
+
+#[test]
+fn no_actions_for_an_old_peer_or_missing_capability() {
+    for major in [0, 1] {
+        let (_dir, client, l) = fixture();
+        let job = thread::spawn(move || {
+            let mut stream = greet(&l, &Id::random().unwrap(), major);
+            assert_eq!(stream.read(&mut [0u8; 4]).unwrap(), 0);
+        });
+        let res = client.perform(
+            Action::Cycle {
+                window: "a".to_owned().try_into().unwrap(),
+                direction: Direction::Next,
+            },
+            &Control::default(),
+        );
+        assert_eq!(
+            res,
+            Err(if major == 0 {
+                Error::Incompatible
+            } else {
+                Error::Unsupported
+            })
+        );
+        job.join().unwrap();
+    }
+}
+
+#[test]
+fn accepted_is_not_completion_and_replay_preserves_request_and_deadline() {
+    let (_dir, client, l) = fixture();
+    let job = thread::spawn(move || {
+        let sid = Id::random().unwrap();
+        let mut prev = None;
+        for i in 0..2 {
+            let mut conn = greet(&l, &sid, 1);
+            let Frame::Request {
+                session,
+                request,
+                action,
+                deadline_ms,
+            } = recv(&mut conn)
+            else {
+                panic!()
+            };
+            assert_eq!(session, sid);
+            assert_eq!(action, locate());
+            if let Some(old) = prev {
+                assert_eq!((request.clone(), deadline_ms), old)
+            }
+            prev = Some((request.clone(), deadline_ms));
+            if i == 0 {
+                send(&mut conn, reply(&sid, &request, Status::Accepted));
+            } else {
+                send(&mut conn, reply(&sid, &request, Status::Existing));
+            }
+        }
+        drop(greet(&l, &Id::random().unwrap(), 1))
+    });
+    let c = Control::default();
+    let mut conn = client.connect(&c).unwrap();
+    let t = conn.ticket(locate(), Duration::from_secs(1)).unwrap();
+    let mut accepted = false;
+    let result = conn.execute(&t, &c, || accepted = true);
+    assert!(accepted);
+    assert_eq!(result, Err(Error::Disconnected));
+    let mut conn = client.connect(&c).unwrap();
+    assert_eq!(
+        conn.execute(&t, &c, || {}).unwrap().status,
+        Status::Existing
+    );
+    let mut changed = client.connect(&c).unwrap();
+    assert_eq!(changed.execute(&t, &c, || {}), Err(Error::Changed));
+    job.join().unwrap()
+}
+#[test]
+fn timeouts_and_cancellation_invalidate_the_stream_and_send_cancel() {
+    for cancelled in [true, false] {
+        let (_dir, client, l) = fixture();
+        let job = thread::spawn(move || {
+            let sid = Id::random().unwrap();
+            let mut conn = greet(&l, &sid, 1);
+            let Frame::Request { request, .. } = recv(&mut conn) else {
+                panic!()
+            };
+            send(&mut conn, reply(&sid, &request, Status::Accepted));
+            let Frame::Cancel {
+                session,
+                request: id,
+            } = recv(&mut conn)
+            else {
+                panic!()
+            };
+            assert_eq!(session, sid);
+            assert_eq!(request, id);
+            let data = serde_json::to_vec(&reply(&sid, &request, Status::Completed)).unwrap();
+            let _ = conn.write_all(&(data.len() as u32).to_be_bytes());
+            let _ = conn.write_all(&data);
+        });
+        let c = Control::default();
+        let mut conn = client.connect(&c).unwrap();
+        let t = conn
+            .ticket(
+                locate(),
+                Duration::from_millis(if cancelled { 1000 } else { 110 }),
+            )
+            .unwrap();
+        let start = Instant::now();
+        let result = conn.execute(&t, &c, || {
+            if cancelled {
+                c.cancel()
+            }
+        });
+        assert_eq!(
+            result,
+            Err(if cancelled {
+                Error::Cancelled
+            } else {
+                Error::Timeout
+            })
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            conn.execute(&t, &Control::default(), || {}),
+            Err(Error::Disconnected)
+        );
+        job.join().unwrap()
+    }
+}
+#[test]
+fn wrong_request_oversized_length_and_session_change_are_rejected() {
+    for mode in 0..3 {
+        let (_dir, client, l) = fixture();
+        let job = thread::spawn(move || {
+            let sid = Id::random().unwrap();
+            let mut conn = greet(&l, &sid, 1);
+            let Frame::Request { request, .. } = recv(&mut conn) else {
+                panic!()
+            };
+            let other = Id::random().unwrap();
+            match mode {
+                0 => send(&mut conn, reply(&sid, &other, Status::Completed)),
+                1 => send(&mut conn, reply(&other, &request, Status::Completed)),
+                _ => conn.write_all(&u32::MAX.to_be_bytes()).unwrap(),
+            }
+        });
+        let result = client.perform(locate(), &Control::default());
+        assert_eq!(
+            result,
+            Err(if mode == 2 {
+                Error::Protocol
+            } else {
+                Error::Changed
+            })
+        );
+        job.join().unwrap();
+    }
+}
+
+#[test]
+fn restore_checks_all_keys_before_loading_and_never_resurrects_closed_or_offline_cards() {
+    let mut b = Browser::default();
+    let a = b.new_window(Place::folder("/materials")).window;
+    let hidden = b.new_window(Place::folder("/download")).window;
+    let offline = b
+        .new_window(Place::Directory {
+            path: "/mnt/usb".into(),
+            volume: Some(VolumeRef {
+                uuid: "abc".into(),
+                root: "/mnt/usb".into(),
+            }),
+        })
+        .window;
+    let snapshot = Snapshot::capture(b).unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("workspace.json");
+    snapshot.persist(&path).unwrap();
+    let loaded = Snapshot::load(&path).unwrap().unwrap();
+    assert_eq!(loaded.id, snapshot.id);
+    fs::write(&path, b"damaged").unwrap();
+    assert!(snapshot.persist(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    let inv = Inventory::default();
+    let Action::Restore { cards, .. } = loaded.restore_action(&inv) else {
+        panic!()
+    };
+    assert!(!cards[2].online);
+    let session = Id::random().unwrap();
+    let mut restore = Restore::new(loaded, session.clone());
+    let result = |card, state| CardResult { card, state };
+    let mut reply = Outcome {
+        status: Status::Partial,
+        cards: vec![
+            result(a, State::Visible),
+            result(hidden, State::Hidden),
+            result(offline, State::Visible),
+            result(999, State::Visible),
+        ],
+    };
+    assert!(restore.update(&session, &reply, &inv).is_err());
+    reply.cards.pop();
+    assert!(
+        restore
+            .update(&Id::random().unwrap(), &reply, &inv)
+            .is_err()
+    );
+    let changes = restore.update(&session, &reply, &inv).unwrap();
+    assert_eq!(changes.open.len(), 1);
+    assert_eq!(changes.open[0].id, a);
+    assert_eq!(changes.offline, vec![offline]);
+    assert!(
+        restore
+            .update(&session, &reply, &inv)
+            .unwrap()
+            .open
+            .is_empty()
+    );
+    restore.closed(a);
+    reply.cards[1].state = State::Visible;
+    let changes = restore.update(&session, &reply, &inv).unwrap();
+    assert_eq!(changes.open.len(), 1);
+    assert_eq!(changes.open[0].id, hidden);
+}
+
+#[test]
+fn empty_partial_never_completes_a_window_action() {
+    let (_dir, client, listener) = fixture();
+    let peer = thread::spawn(move || {
+        let session = Id::random().unwrap();
+        let mut conn = greet(&listener, &session, 1);
+        let Frame::Request { request, .. } = recv(&mut conn) else {
+            panic!()
+        };
+        send(&mut conn, reply(&session, &request, Status::Partial));
+    });
+    assert_eq!(
+        client.perform(locate(), &Control::default()),
+        Err(Error::Protocol)
+    );
+    peer.join().unwrap();
+}
+
+#[test]
+fn retiring_a_saved_card_never_reopens_it_or_applies_to_a_new_snapshot() {
+    let mut b = Browser::default();
+    let a = b.new_window(Place::Home).window;
+    let b_id = b.new_window(Place::Trash).window;
+    let third = b.new_window(Place::Home).window;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("workspace.json");
+    let snapshot = Snapshot::capture(b.clone()).unwrap();
+    snapshot.persist(&path).unwrap();
+    thread::scope(|scope| {
+        for card in [a, b_id] {
+            let path = &path;
+            let id = &snapshot.id;
+            scope.spawn(move || Snapshot::retire_saved(path, id, card).unwrap());
+        }
+    });
+    let saved = Snapshot::load(&path).unwrap().unwrap();
+    assert!(saved.has_cards());
+    assert!(snapshot.persist(&path).is_err());
+    let inv = Inventory::default();
+    let Action::Restore { cards, .. } = saved.restore_action(&inv) else {
+        panic!()
+    };
+    assert_eq!(
+        cards,
+        vec![SavedCard {
+            card: third,
+            online: true
+        }]
+    );
+    let session = Id::random().unwrap();
+    let mut restore = Restore::new(saved, session.clone());
+    assert!(restore.reuse_live(a).is_err());
+    let out = Outcome {
+        status: Status::Completed,
+        cards: vec![CardResult {
+            card: a,
+            state: State::Visible,
+        }],
+    };
+    assert!(restore.begin(&session, &out, &inv).is_err());
+    assert!(
+        restore
+            .update(&session, &out, &inv)
+            .unwrap()
+            .open
+            .is_empty()
+    );
+    Snapshot::retire_saved(&path, &snapshot.id, third).unwrap();
+    assert!(!Snapshot::load(&path).unwrap().unwrap().has_cards());
+    let fresh = Snapshot::capture(b).unwrap();
+    fresh.persist(&path).unwrap();
+    Snapshot::retire_saved(&path, &snapshot.id, a).unwrap();
+    assert_eq!(
+        Snapshot::load(&path).unwrap().unwrap().restore_action(&inv),
+        fresh.restore_action(&inv)
+    );
+}
+
+#[test]
+fn initial_restore_is_complete_or_explicitly_partial_and_reserves_hidden_ids() {
+    let mut b = Browser::default();
+    let a = b.new_window(Place::folder("/unread")).window;
+    let hidden = b.new_window(Place::folder("/not_yet")).window;
+    let missing = b.new_window(Place::folder("/missing")).window;
+    let s = Snapshot::capture(b).unwrap();
+    let mut preferences = Browser::default();
+    preferences.mirror_locate = true;
+    let mut shell = s.shell(&preferences);
+    assert!(shell.windows.is_empty() && shell.mirror_locate);
+    assert!(shell.new_window(Place::Home).window > missing);
+    let session = Id::random().unwrap();
+    let inv = Inventory::default();
+    let mut plan = Restore::new(s, session.clone());
+    plan.reuse_live(a).unwrap();
+    let mut out = Outcome {
+        status: Status::Completed,
+        cards: vec![
+            CardResult {
+                card: a,
+                state: State::Visible,
+            },
+            CardResult {
+                card: hidden,
+                state: State::Hidden,
+            },
+        ],
+    };
+    assert!(plan.begin(&session, &out, &inv).is_err());
+    out.status = Status::Partial;
+    let delta = plan.begin(&session, &out, &inv).unwrap();
+    assert_eq!(delta.missing, vec![missing]);
+    assert!(delta.open.is_empty() && plan.expects_updates() && plan.is_live(a));
+    assert!(plan.begin(&session, &out, &inv).is_err());
+    out.status = Status::Completed;
+    out.cards[1].state = State::Visible;
+    let changes = plan.update(&session, &out, &inv).unwrap();
+    assert_eq!(changes.open.len(), 1);
+    shell.windows.extend(changes.open);
+    shell.validate().unwrap();
+    assert!(!plan.expects_updates());
+    assert!(plan.update(&session, &out, &inv).unwrap().open.is_empty());
+    out.cards[1].state = State::Closed;
+    assert_eq!(
+        plan.update(&session, &out, &inv).unwrap().close,
+        vec![hidden]
+    );
+    out.cards[1].state = State::Visible;
+    assert!(plan.update(&session, &out, &inv).unwrap().open.is_empty());
+}

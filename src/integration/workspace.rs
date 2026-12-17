@@ -1,0 +1,285 @@
+//! A workspace is split across two owners. Only this application knows paths.
+//! Mirror chooses which cards to expose. Hidden cards do no directory I/O.
+use super::{Action, CardResult, Error, Id, LiveCard, Outcome, SavedCard, State, Status};
+use crate::{
+    devices::Inventory,
+    navigation::{Browser, Window},
+    storage,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    version: u16,
+    pub id: Id,
+    pub browser: Browser,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired: BTreeSet<u64>,
+}
+impl Snapshot {
+    pub fn capture(browser: Browser) -> Result<Self, Error> {
+        browser.validate().map_err(|_| Error::Protocol)?;
+        if browser.windows.is_empty() {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            version: 1,
+            id: Id::random()?,
+            browser,
+            retired: BTreeSet::new(),
+        })
+    }
+    pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        let s: Option<Self> = storage::load(path)?;
+        if let Some(value) = &s {
+            value.validate()?;
+        }
+        Ok(s)
+    }
+    fn validate(&self) -> io::Result<()> {
+        if self.version != 1
+            || self.browser.windows.is_empty()
+            || self
+                .retired
+                .iter()
+                .any(|id| self.browser.window(*id).is_none())
+        {
+            return Err(storage::invalid());
+        }
+        self.browser.validate()
+    }
+    pub fn persist(&self, path: &Path) -> io::Result<()> {
+        self.validate()?;
+        let _lock = storage::state_lock(path)?;
+        if let Some(previous) = Self::load(path)?
+            && previous.id == self.id
+            && !previous.retired.is_subset(&self.retired)
+        {
+            return Err(storage::invalid());
+        }
+        storage::write(path, self)
+    }
+    pub fn has_cards(&self) -> bool {
+        self.retired.len() < self.browser.windows.len()
+    }
+    pub fn retire(&mut self, card: u64) -> bool {
+        self.browser.window(card).is_some() && self.retired.insert(card)
+    }
+    /// Merge per-window close events under the same lock as publication. A
+    /// stale close must not overwrite a newer save or undo another close.
+    pub fn retire_saved(path: &Path, expected: &Id, card: u64) -> io::Result<()> {
+        let _lock = storage::state_lock(path)?;
+        let Some(mut saved) = Self::load(path)? else {
+            return Ok(());
+        };
+        if &saved.id == expected && saved.retire(card) {
+            storage::write(path, &saved)?;
+        }
+        Ok(())
+    }
+    /// Retain the entire allocator range including IDs of deferred windows.
+    /// Do not read a directory just to recover its tab description.
+    pub fn shell(&self, settings: &Browser) -> Browser {
+        let mut browser = self.browser.clone();
+        browser.windows.clear();
+        browser.active = None;
+        browser.mirror_locate = settings.mirror_locate;
+        browser.labels_expanded = settings.labels_expanded;
+        browser.resume_on_launch = settings.resume_on_launch;
+        browser
+    }
+    pub fn save_action(&self, cards: Vec<LiveCard>) -> Result<Action, Error> {
+        if !self.retired.is_empty()
+            || cards.len() != self.browser.windows.len()
+            || cards.iter().any(|c| self.browser.window(c.card).is_none())
+        {
+            return Err(Error::Protocol);
+        }
+        let action = Action::Save {
+            snapshot: self.id.clone(),
+            cards,
+        };
+        action.validate()?;
+        Ok(action)
+    }
+    pub fn restore_action(&self, inventory: &Inventory) -> Action {
+        let cards = self
+            .browser
+            .windows
+            .iter()
+            .filter(|w| !self.retired.contains(&w.id))
+            .map(|w| SavedCard {
+                card: w.id,
+                online: online(w, inventory),
+            })
+            .collect();
+        Action::Restore {
+            snapshot: self.id.clone(),
+            cards,
+        }
+    }
+}
+
+fn online(w: &Window, inventory: &Inventory) -> bool {
+    w.panes.iter().all(|p| inventory.online(&p.tab().place))
+}
+
+pub struct Restore {
+    snapshot: Snapshot,
+    session: Id,
+    pending: BTreeMap<u64, State>,
+    loaded: BTreeSet<u64>,
+    closed: BTreeSet<u64>,
+}
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub open: Vec<Window>,
+    pub missing: Vec<u64>,
+    pub offline: Vec<u64>,
+    pub close: Vec<u64>,
+}
+
+impl Restore {
+    pub fn new(snapshot: Snapshot, session: Id) -> Self {
+        let closed = snapshot.retired.clone();
+        Self {
+            snapshot,
+            session,
+            pending: BTreeMap::new(),
+            loaded: BTreeSet::new(),
+            closed,
+        }
+    }
+    pub fn snapshot_id(&self) -> &Id {
+        &self.snapshot.id
+    }
+    pub fn session(&self) -> &Id {
+        &self.session
+    }
+    pub fn pending_action(&self) -> Action {
+        Action::Pending {
+            snapshot: self.snapshot.id.clone(),
+        }
+    }
+    pub fn expects_updates(&self) -> bool {
+        self.snapshot.browser.windows.iter().any(|w| {
+            !self.closed.contains(&w.id)
+                && !self.loaded.contains(&w.id)
+                && self.pending.get(&w.id) != Some(&State::Missing)
+        })
+    }
+    pub fn is_live(&self, card: u64) -> bool {
+        self.loaded.contains(&card)
+    }
+    /// Caller must prove ownership with the current live GDK binding.
+    pub fn reuse_live(&mut self, card: u64) -> Result<(), Error> {
+        if self.snapshot.browser.window(card).is_none() || self.closed.contains(&card) {
+            return Err(Error::Protocol);
+        }
+        self.loaded.insert(card);
+        Ok(())
+    }
+    /// Initial replies must account for all requested cards. Only an explicit
+    /// partial result can omit some, which become missing, never visible.
+    pub fn begin(
+        &mut self,
+        session: &Id,
+        out: &Outcome,
+        inv: &Inventory,
+    ) -> Result<Changes, Error> {
+        if !self.pending.is_empty()
+            || out.cards.is_empty()
+            || out.cards.iter().any(|r| self.closed.contains(&r.card))
+        {
+            return Err(Error::Protocol);
+        }
+        let mut checked = out.clone();
+        for w in &self.snapshot.browser.windows {
+            if !self.closed.contains(&w.id) && !out.cards.iter().any(|r| r.card == w.id) {
+                if out.status != Status::Partial {
+                    return Err(Error::Protocol);
+                }
+                checked.cards.push(CardResult {
+                    card: w.id,
+                    state: State::Missing,
+                });
+            }
+        }
+        self.update(session, &checked, inv)
+    }
+    pub fn closed(&mut self, card: u64) {
+        self.pending.remove(&card);
+        self.loaded.remove(&card);
+        self.closed.insert(card);
+    }
+    pub fn update(
+        &mut self,
+        session: &Id,
+        out: &Outcome,
+        inv: &Inventory,
+    ) -> Result<Changes, Error> {
+        if session != &self.session {
+            return Err(Error::Changed);
+        }
+        if !out.success() {
+            return Err(Error::Unavailable);
+        }
+        // Validate the entire reply before committing any transition.
+        let mut seen = BTreeSet::new();
+        if out
+            .cards
+            .iter()
+            .any(|r| self.snapshot.browser.window(r.card).is_none() || !seen.insert(r.card))
+        {
+            return Err(Error::Protocol);
+        }
+        let mut result = Changes::default();
+        for &CardResult { card, state } in &out.cards {
+            if self.closed.contains(&card) {
+                continue;
+            }
+            let before = self.pending.insert(card, state);
+            match state {
+                State::Visible => {
+                    let w = self.snapshot.browser.window(card).ok_or(Error::Protocol)?;
+                    if !online(w, inv) {
+                        if before != Some(State::Offline) {
+                            result.offline.push(card);
+                        }
+                        self.pending.insert(card, State::Offline);
+                    } else if self.loaded.insert(card) {
+                        result.open.push(w.clone())
+                    }
+                }
+                State::Closed => {
+                    result.close.push(card);
+                    self.closed(card);
+                }
+                State::Offline if before != Some(state) => result.offline.push(card),
+                State::Missing if before != Some(state) => result.missing.push(card),
+                State::Offline | State::Missing => (),
+                State::Hidden => (),
+            }
+        }
+        Ok(result)
+    }
+    pub fn availability(&self, inv: &Inventory) -> Vec<Action> {
+        self.snapshot
+            .browser
+            .windows
+            .iter()
+            .filter(|w| !self.closed.contains(&w.id))
+            .map(|w| Action::Availability {
+                snapshot: self.snapshot.id.clone(),
+                card: w.id,
+                online: online(w, inv),
+            })
+            .collect()
+    }
+}

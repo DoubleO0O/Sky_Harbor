@@ -1,0 +1,337 @@
+//! A preview owns neither the underlying file nor the browser's selection.
+//! Only a checked RGBA buffer or plain UTF-8 text reaches a GTK widget.
+use super::{Desktop, Id, widgets::*};
+use gtk::{gdk, glib, prelude::*};
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags as W};
+use sky_harbor::{
+    catalog::scan::{Item, Kind},
+    fs_ops::Control,
+    navigation::Place,
+    preview::{self, Error, Preview, raster::Frame},
+};
+use std::{
+    cell::RefCell,
+    os::fd::{AsRawFd, OwnedFd},
+    path::Path,
+    rc::Rc,
+};
+
+const PIXELS: u32 = 1440;
+enum Page {
+    Text(String),
+    Picture(Frame, bool),
+}
+
+pub(super) fn texture(frame: Frame) -> gdk::Texture {
+    gdk::MemoryTexture::new(
+        frame.width as i32,
+        frame.height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(frame.rgba),
+        frame.width as usize * 4,
+    )
+    .upcast()
+}
+
+fn watch(path: &Path) -> rustix::io::Result<OwnedFd> {
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+    inotify::add_watch(
+        &fd,
+        path,
+        W::MODIFY | W::ATTRIB | W::MOVE_SELF | W::DELETE_SELF | W::CLOSE_WRITE | W::DONT_FOLLOW,
+    )?;
+    Ok(fd)
+}
+
+pub(super) struct Viewer {
+    window: Option<gtk::Window>,
+    pub place: Place,
+    content: gtk::Box,
+    status: gtk::Label,
+    work: Control,
+    watch: RefCell<Option<glib::SourceId>>,
+}
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.cancel()
+    }
+}
+impl Viewer {
+    pub fn close(&self, panels: &super::panels::Panels) {
+        if let Some(win) = self.window.as_ref() {
+            win.destroy();
+        } else {
+            panels.dismiss();
+        }
+    }
+    fn cancel(&self) {
+        self.work.cancel();
+        if let Some(source) = self.watch.take() {
+            source.remove()
+        }
+    }
+    pub fn invalidated(&self) {
+        if !self.work.is_cancelled() {
+            self.failed(&Error::Changed)
+        }
+    }
+    fn failed(&self, error: &Error) {
+        self.cancel();
+        clear(&self.content);
+        self.status.set_text("已停止预览");
+        self.content.append(&message(
+            "dialog-warning-symbolic",
+            "无法预览",
+            &error.to_string(),
+        ));
+    }
+    fn observe(self: &Rc<Self>, fd: OwnedFd) {
+        let weak = Rc::downgrade(self);
+        let source = glib::source::unix_fd_add_local(
+            fd.as_raw_fd(),
+            glib::IOCondition::IN | glib::IOCondition::ERR | glib::IOCondition::HUP,
+            move |_, _| {
+                let _keep_alive = &fd;
+                if let Some(v) = weak.upgrade() {
+                    v.watch.take();
+                    v.invalidated();
+                }
+                glib::ControlFlow::Break
+            },
+        );
+        self.watch.replace(Some(source));
+    }
+    fn display(&self, page: Page, monitored: bool) {
+        clear(&self.content);
+        let detail = match page {
+            Page::Picture(frame, pdf) => {
+                let image = gtk::Picture::for_paintable(&texture(frame));
+                image.set_content_fit(gtk::ContentFit::Contain);
+                image.set_hexpand(true);
+                image.set_vexpand(true);
+                image.set_can_shrink(true);
+                image.add_css_class("preview-media");
+                self.content.append(&image);
+                if pdf {
+                    "PDF  ·  第 1 页"
+                } else {
+                    "图片  ·  静态画面"
+                }
+            }
+            Page::Text(text) => {
+                let view = gtk::TextView::builder()
+                    .editable(false)
+                    .cursor_visible(false)
+                    .monospace(true)
+                    .wrap_mode(gtk::WrapMode::WordChar)
+                    .top_margin(26)
+                    .bottom_margin(26)
+                    .left_margin(30)
+                    .right_margin(30)
+                    .pixels_below_lines(3)
+                    .build();
+                view.buffer().set_text(&text);
+                self.content.append(&scroll(&view));
+                "UTF-8  ·  纯文本"
+            }
+        };
+        self.status.set_text(&format!(
+            "{}   ·   {}",
+            detail,
+            if monitored {
+                "只读"
+            } else {
+                "只读快照，无法监听更新"
+            }
+        ));
+    }
+}
+
+impl Desktop {
+    pub(super) fn preview(&self, id: Id) {
+        if let Some(ui) = self.ui(id) {
+            ui.binding.cancel_preview();
+        }
+        if let Some(item) = self.preview_file(id) {
+            self.display_preview(id, item, None)
+        }
+    }
+    pub(super) fn preview_file(&self, id: Id) -> Option<Item> {
+        let rows = self.require_selection(id);
+        if rows.is_empty() {
+            return None;
+        }
+        if rows.len() != 1 || rows[0].item.kind != Kind::File || rows[0].trash.is_some() {
+            self.alert(id, "请选择一个普通文件进行预览");
+            return None;
+        }
+        rows.into_iter().next().map(|r| r.item)
+    }
+    pub(super) fn display_preview(
+        &self,
+        id: Id,
+        item: Item,
+        plan: Option<super::mirror::PreparedPreview>,
+    ) {
+        let Some(ui) = self.ui(id) else { return };
+        if ui.panels.active() {
+            return;
+        }
+        let place = self.inventory.borrow().folder(&item.path);
+        if !self.inventory.borrow().online(&place) {
+            self.alert(id, "原设备不可用，未打开文件");
+            return;
+        }
+        if let Some(previous) = ui.preview.take() {
+            previous.close(&ui.panels);
+        }
+        // A second surface is useful only after the peer has confirmed the
+        // capability and GDK has exported this source window.
+        let window = plan.as_ref().map(|_| {
+            let win = gtk::Window::builder()
+                .application(&self.app)
+                .title("只读预览 — Sky Harbor")
+                .default_width(780)
+                .default_height(555)
+                .build();
+            win.add_css_class("harbor");
+            win
+        });
+        let bar = row(8);
+        bar.add_css_class("preview-bar");
+        let title = short(&item.name, "preview-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        title.set_tooltip_text(Some(&item.name));
+        bar.append(&icon("view-reveal-symbolic", 19));
+        if window.is_some() {
+            let drag = gtk::WindowHandle::new();
+            drag.set_child(Some(&title));
+            drag.set_hexpand(true);
+            bar.append(&drag);
+        } else {
+            bar.append(&title);
+            bar.append(&label("本地预览", "small"));
+        }
+        bar.append(&label(&bytes(item.stamp.length), "small"));
+        let root = column(0);
+        if let Some(win) = window.as_ref() {
+            let viewer = win.downgrade();
+            bar.append(&tool(
+                "window-close-symbolic",
+                "关闭预览  Esc",
+                move || {
+                    if let Some(w) = viewer.upgrade() {
+                        w.close();
+                    }
+                },
+            ));
+            win.set_titlebar(Some(&bar));
+        } else {
+            let weak = Rc::downgrade(&ui);
+            bar.append(&tool(
+                "window-close-symbolic",
+                "关闭预览  Esc",
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.panels.dismiss();
+                    }
+                },
+            ));
+            root.append(&bar);
+        }
+        let content = column(0);
+        content.add_css_class("preview-content");
+        content.set_vexpand(true);
+        content.append(&placeholder("正在读取只读预览…"));
+        let footer = row(8);
+        footer.add_css_class("statusbar");
+        let status = short("读取中", "muted");
+        footer.append(&status);
+        footer.append(&label("空格或 Esc 关闭", "small"));
+        root.append(&content);
+        root.append(&footer);
+        let view = Rc::new(Viewer {
+            window: window.clone(),
+            content,
+            status,
+            place,
+            work: Control::default(),
+            watch: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&ui);
+        let owner = Rc::downgrade(&view);
+        let release = move || {
+            if let (Some(ui), Some(viewer)) = (weak.upgrade(), owner.upgrade())
+                && ui
+                    .preview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(&viewer, p))
+            {
+                ui.preview.take();
+            }
+        };
+        ui.preview.replace(Some(view.clone()));
+        if let (Some(plan), Some(win)) = (plan, window) {
+            win.set_child(Some(&root));
+            win.connect_close_request(move |_| {
+                release();
+                glib::Propagation::Proceed
+            });
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let window = win.downgrade();
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                if matches!(key, gdk::Key::Escape | gdk::Key::space)
+                    || (mods.contains(gdk::ModifierType::CONTROL_MASK)
+                        && key.to_lower() == gdk::Key::w)
+                {
+                    if let Some(w) = window.upgrade() {
+                        w.close()
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            win.add_controller(keys);
+            self.place_preview(id, &win, plan);
+            win.set_visible(true);
+        } else {
+            ui.panels.preview(&root, release);
+        }
+        let task = view.work.clone();
+        let weak = Rc::downgrade(&view);
+        let path = item.path.clone();
+        let stamp = item.stamp;
+        self.worker(
+            move || {
+                let fd = watch(&path).ok();
+                let page = match preview::load(&path, stamp, PIXELS, &task)? {
+                    Preview::Text(s) => Page::Text(s),
+                    Preview::Image(data) => Page::Picture(Frame::decode(&data, PIXELS)?, false),
+                    Preview::Pdf(data) => Page::Picture(Frame::decode(&data, PIXELS)?, true),
+                };
+                Ok::<_, Error>((page, fd))
+            },
+            move |d, result| {
+                let Some(viewer) = weak.upgrade() else { return };
+                if viewer.work.is_cancelled() {
+                    return;
+                }
+                if !d.inventory.borrow().online(&viewer.place) {
+                    viewer.invalidated();
+                    return;
+                }
+                match result {
+                    Err(e) => viewer.failed(&e),
+                    Ok((page, fd)) => {
+                        viewer.display(page, fd.is_some());
+                        if let Some(fd) = fd {
+                            viewer.observe(fd)
+                        }
+                    }
+                }
+            },
+        )
+    }
+}

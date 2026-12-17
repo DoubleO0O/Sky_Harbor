@@ -1,0 +1,177 @@
+use sky_harbor::devices::{Inventory, size_text};
+use sky_harbor::navigation::Place;
+use std::path::Path;
+
+fn sample(id: &str) -> Inventory {
+    let text=r#"{"blockdevices":[
+        {"path":"/dev/vda","type":"disk","tran":"virtio","children":[{"path":"/dev/vda1","type":"part","fstype":"ext4","mountpoints":["/"],"label":"Arch","size":9999}]},
+        {"path":"/dev/sdb","type":"disk","tran":"usb","model":"Disk","serial":"xx","children":[{"path":"/dev/sdb1","type":"part","uuid":"VOLUME","label":"收藏","size":12345,"fstype":"vfat","mountpoints":["/run/media/test/收藏"]}]},
+        {"path":"/dev/sr0","type":"rom","fstype":"iso9660","rm":true},
+        {"path":"/dev/sda","type":"disk","fstype":"swap"}
+    ]}"#.replace("VOLUME",id);
+    Inventory::parse(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn parent_bus_and_real_mount_identity_survive_mountpoint_reuse() {
+    let list = sample("abc");
+    assert_eq!(list.volumes.len(), 2);
+    assert_eq!(list.volumes[0].name, "Arch");
+    let usb = &list.volumes[1];
+    assert!(usb.removable);
+    assert_eq!(usb.drive, Path::new("/dev/sdb"));
+    let folder = list.folder("/run/media/test/收藏/sub");
+    assert!(list.online(&folder));
+    assert!(!sample("xyz").online(&folder));
+    assert!(!Inventory::default().online(&folder));
+    assert_eq!(
+        list.folder("/run/media/test/收藏2"),
+        Place::folder("/run/media/test/收藏2")
+    );
+}
+#[test]
+fn capacities_show_units_without_fake_volumes() {
+    assert_eq!(size_text(0), "0 B");
+    assert_eq!(size_text(1536), "1.5 KiB");
+    assert_eq!(size_text(5u64 << 30), "5.0 GiB");
+}
+#[test]
+#[ignore = "requires Harbor USB in the isolated Arch desktop session"]
+fn guest_inventory_reports_measured_free_space() {
+    let list = Inventory::discover().unwrap();
+    let v = list
+        .volumes
+        .iter()
+        .find(|v| v.serial.as_deref() == Some("HarborVirtual01"))
+        .unwrap();
+    assert_eq!(v.name, "HarborUSB");
+    assert!(v.removable);
+    assert!(v.available.is_some_and(|n| n > 0 && n <= v.total));
+    assert_eq!(v.fs_type, "ext4");
+    assert!(v.uuid.is_some());
+    println!("PASS {} total={} free={:?}", v.name, v.total, v.available)
+}
+
+#[test]
+#[ignore = "interactive test for one disposable Harbor VM disk, opt in to one action"]
+fn virtual_device_action() {
+    use sky_harbor::devices::{Action, DeviceResult, operate};
+    assert_eq!(
+        std::fs::read_to_string("/etc/hostname").unwrap().trim(),
+        "harbor-arch"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/sys/class/dmi/id/product_name")
+            .unwrap()
+            .trim(),
+        "Standard PC (Q35 + ICH9, 2009)"
+    );
+    assert!(Path::new("/dev/disk/by-id/virtio-HarborTestDisk").exists());
+    let list = Inventory::discover().unwrap();
+    let v = list
+        .volumes
+        .iter()
+        .find(|v| v.serial.as_deref() == Some("HarborVirtual01"))
+        .unwrap();
+    assert!(v.removable);
+    assert_eq!(v.name, "HarborUSB");
+    assert_eq!(v.fs_type, "ext4");
+    let by_id = std::fs::canonicalize("/dev/disk/by-id/usb-QEMU_QEMU_HARDDISK_HarborVirtual01-0:0")
+        .unwrap();
+    assert_eq!(by_id, v.device);
+    let mode = std::env::var("HARBOR_LAB_ACTION").unwrap();
+    match mode.as_str() {
+        "busy" => {
+            let root = v.mount.as_ref().unwrap();
+            let keep = tempfile::NamedTempFile::new_in(root).unwrap();
+            std::fs::write(keep.path(), b"held open").unwrap();
+            let response = operate(v, Action::Eject);
+            assert!(response.is_err(), "busy media must remain mounted");
+            let fresh = Inventory::discover().unwrap();
+            assert!(
+                fresh
+                    .volumes
+                    .iter()
+                    .any(|d| d.uuid == v.uuid && d.mount == v.mount)
+            );
+            assert_eq!(std::fs::read(keep.path()).unwrap(), b"held open");
+            println!("PASS busy refusal, mount retained and contents intact");
+        }
+        "eject" => {
+            assert!(v.mount.is_some());
+            let result = operate(v, Action::Eject).unwrap();
+            assert!(matches!(
+                result,
+                DeviceResult::SafeToRemove | DeviceResult::UnmountedOnly
+            ));
+            assert!(
+                Inventory::discover()
+                    .unwrap()
+                    .volumes
+                    .iter()
+                    .all(|d| d.uuid != v.uuid || d.mount.is_none())
+            );
+            println!("PASS after close, unmounted, response={result:?}");
+        }
+        "mount" => {
+            assert!(v.mount.is_none());
+            let DeviceResult::Mounted(mount) = operate(v, Action::Mount).unwrap() else {
+                panic!()
+            };
+            assert!(mount.is_dir());
+            assert!(
+                Inventory::discover()
+                    .unwrap()
+                    .volumes
+                    .iter()
+                    .any(|d| d.uuid == v.uuid && d.mount.as_ref() == Some(&mount))
+            );
+            println!("PASS mounted and confirmed");
+        }
+        _ => panic!("explicit lab action required"),
+    }
+}
+
+#[test]
+fn a_local_tab_must_not_switch_to_an_overlay_or_ambiguous_media() {
+    let inv = sample("abc");
+    let path = Path::new("/run/media/test/收藏/sub");
+    let local = Place::folder(path);
+    assert!(Inventory::default().online(&local));
+    assert!(!inv.online(&local));
+    let original = inv.folder(path);
+    assert!(inv.online(&original));
+    assert!(inv.can_manage(&inv.volumes[1]));
+    let mut ambiguous = inv.clone();
+    let mut dup = inv.volumes[1].clone();
+    dup.drive = "/dev/sdc".into();
+    dup.device = "/dev/sdc1".into();
+    dup.mount = Some("/run/media/test/elsewhere".into());
+    ambiguous.volumes.push(dup);
+    assert!(!ambiguous.online(&original));
+    assert!(!ambiguous.can_manage(&ambiguous.volumes[1]));
+    ambiguous.volumes[2].uuid = Some("xyz".into());
+    assert!(ambiguous.online(&original));
+    ambiguous.volumes[2].mount.clone_from(&inv.volumes[1].mount);
+    assert!(!ambiguous.can_manage(&ambiguous.volumes[1]));
+    assert!(!ambiguous.can_manage(&ambiguous.volumes[2]));
+    assert!(!ambiguous.online(&original));
+    assert!(!ambiguous.online(&ambiguous.folder(path)));
+}
+
+#[test]
+fn a_hotplug_bus_is_not_enough_to_manage_a_system_drive() {
+    let mut list = sample("external");
+    list.volumes[0].removable = true;
+    list.volumes[0].uuid = Some("root".into());
+    assert!(!list.can_manage(&list.volumes[0]));
+    list.volumes[1].drive = "/dev/vda".into();
+    assert!(!list.can_manage(&list.volumes[1]));
+    list.volumes[0].mount = Some("/home".into());
+    assert!(!list.can_manage(&list.volumes[1]));
+    list.volumes[0].mount = None;
+    assert!(list.can_manage(&list.volumes[1]));
+    list.volumes[1].uuid = None;
+    assert!(!list.can_manage(&list.volumes[1]));
+    assert!(!list.online(&list.folder("/run/media/test/收藏")));
+}

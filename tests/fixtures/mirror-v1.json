@@ -1,0 +1,192 @@
+[
+  {
+    "type": "hello",
+    "major": 1,
+    "minor": 0,
+    "nonce": "11111111111111111111111111111111",
+    "client": "22222222222222222222222222222222"
+  },
+  {
+    "type": "welcome",
+    "major": 1,
+    "minor": 0,
+    "nonce": "11111111111111111111111111111111",
+    "session": "33333333333333333333333333333333",
+    "capabilities": [
+      "locate",
+      "place",
+      "cycle",
+      "workspace",
+      "preview",
+      "cleanup"
+    ]
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "44444444444444444444444444444444",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "locate",
+      "window": "harbor-1",
+      "target": "other",
+      "focus": "preserve"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "55555555555555555555555555555555",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "place",
+      "window": "harbor-1",
+      "target": {
+        "index": 1
+      },
+      "focus": "take"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "66666666666666666666666666666666",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "preview",
+      "source": "harbor-1",
+      "window": "harbor-2",
+      "target": "other"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "77777777777777777777777777777777",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "cycle",
+      "window": "harbor-1",
+      "direction": "next"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "88888888888888888888888888888888",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "save",
+      "snapshot": "88888888888888888888888888888888",
+      "cards": [
+        {
+          "card": 1,
+          "window": "harbor-1"
+        },
+        {
+          "card": 3,
+          "window": "harbor-2"
+        }
+      ]
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "99999999999999999999999999999999",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "restore",
+      "snapshot": "88888888888888888888888888888888",
+      "cards": [
+        {
+          "card": 1,
+          "online": true
+        },
+        {
+          "card": 3,
+          "online": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "pending",
+      "snapshot": "88888888888888888888888888888888"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "attach",
+      "snapshot": "88888888888888888888888888888888",
+      "card": 1,
+      "window": "harbor-3"
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "cccccccccccccccccccccccccccccccc",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "availability",
+      "snapshot": "88888888888888888888888888888888",
+      "card": 3,
+      "online": true
+    }
+  },
+  {
+    "type": "request",
+    "session": "33333333333333333333333333333333",
+    "request": "dddddddddddddddddddddddddddddddd",
+    "deadline_ms": 150000,
+    "action": {
+      "op": "close",
+      "window": "harbor-1"
+    }
+  },
+  {
+    "type": "reply",
+    "session": "33333333333333333333333333333333",
+    "request": "44444444444444444444444444444444",
+    "status": "accepted",
+    "cards": []
+  },
+  {
+    "type": "reply",
+    "session": "33333333333333333333333333333333",
+    "request": "44444444444444444444444444444444",
+    "status": "completed",
+    "cards": []
+  },
+  {
+    "type": "reply",
+    "session": "33333333333333333333333333333333",
+    "request": "99999999999999999999999999999999",
+    "status": "partial",
+    "cards": [
+      {
+        "card": 1,
+        "state": "visible"
+      },
+      {
+        "card": 3,
+        "state": "offline"
+      }
+    ]
+  },
+  {
+    "type": "cancel",
+    "session": "33333333333333333333333333333333",
+    "request": "77777777777777777777777777777777"
+  }
+]
