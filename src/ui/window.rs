@@ -4,12 +4,47 @@ use gtk::{
     glib,
     prelude::*,
 };
-use sky_harbor::navigation::{CloseTab, Place, View};
+use sky_harbor::navigation::{CloseTab, Place, Target, View};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     time::Duration,
 };
+
+/// Save the actual editor until a pointer-opened menu closes. Do not copy
+/// its text or selection into a later tab, pane or window.
+struct MenuEdit {
+    target: Target,
+    editor: glib::WeakRef<gtk::Text>,
+}
+
+impl MenuEdit {
+    fn capture(desktop: &Desktop, id: Id) -> Option<Self> {
+        let target = desktop.target(id)?;
+        let pane = desktop.pane_ui(id, target.pane)?;
+        let text = gtk::prelude::GtkWindowExt::focus(&desktop.ui(id)?.win)?
+            .downcast::<gtk::Text>()
+            .ok()?;
+        (text.is_ancestor(&pane.search) || text.is_ancestor(&pane.location)).then(|| Self {
+            target,
+            editor: text.downgrade(),
+        })
+    }
+
+    fn restore(self, win: &gtk::Window, menu: &gtk::MenuButton, current: Option<Target>) {
+        if current == Some(self.target)
+            && gtk::prelude::GtkWindowExt::focus(win)
+                .is_some_and(|w| w == *menu || w.is_ancestor(menu))
+            && let Some(text) = self.editor.upgrade()
+            && text.is_ancestor(win)
+            && text.is_sensitive()
+            && text.is_mapped()
+            && text.is_editable()
+        {
+            text.grab_focus_without_selecting();
+        }
+    }
+}
 
 pub(super) struct WindowUi {
     pub win: gtk::ApplicationWindow,
@@ -392,13 +427,49 @@ impl Desktop {
             "继续上次工作台",
             Box::new(self.action(|d| d.continue_workspace())),
         );
+        // The menu button takes focus on pointer press. Keep only an editor
+        // from this pane, and only until this popover closes. A keyboard-opened
+        // menu keeps GTK's normal focus order.
+        let editor = Rc::new(Cell::new(None));
+        let remember = editor.clone();
+        let weak = self.weak.clone();
+        let visible = pop.downgrade();
+        let press = gtk::GestureClick::new();
+        press.set_button(gtk::gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(move |_, _, _, _| {
+            if visible.upgrade().is_some_and(|p| !p.is_visible()) {
+                remember.set(weak.upgrade().and_then(|d| MenuEdit::capture(&d, id)));
+            }
+        });
+        menu.add_controller(press);
+        let clear = editor.clone();
+        pop.connect_closed(move |_| clear.set(None));
         for intent in super::mirror::Intent::MENU {
             let (icon, title) = intent.description();
-            item(
+            let previous = editor.clone();
+            let weak_pop = pop.downgrade();
+            let button = menu.downgrade();
+            list.append(&labeled(
                 icon,
                 title,
-                Box::new(self.action(move |d| d.mirror_window(id, intent))),
-            );
+                self.action(move |d| {
+                    let saved = previous.take();
+                    if let Some(p) = weak_pop.upgrade() {
+                        p.popdown();
+                    }
+                    // Restore before dispatch. An asynchronous reply cannot
+                    // take focus from a later click, tab switch or dialog.
+                    if let Some(edit) = saved
+                        && let (Some(ui), Some(menu)) = (d.ui(id), button.upgrade())
+                        && ui.win.is_active()
+                        && !ui.panels.active()
+                    {
+                        edit.restore(ui.win.upcast_ref(), &menu, d.target(id));
+                    }
+                    d.mirror_window(id, intent)
+                }),
+            ));
         }
         list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         item(
@@ -792,5 +863,81 @@ impl Desktop {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a dedicated graphical GTK session"]
+    fn menu_return_respects_the_live_editor_selection_and_target() {
+        gtk::init().expect("test requires a graphical session");
+        let win = gtk::Window::new();
+        let content = column(0);
+        let search = gtk::SearchEntry::new();
+        let other = gtk::Entry::new();
+        let menu = gtk::MenuButton::builder().label("Menu").build();
+        menu.set_popover(Some(&gtk::Popover::new()));
+        content.append(&search);
+        content.append(&other);
+        content.append(&menu);
+        win.set_child(Some(&content));
+        win.set_visible(true);
+        let focus = || gtk::prelude::GtkWindowExt::focus(&win).unwrap();
+        let target = Target {
+            window: 1,
+            pane: 0,
+            tab: 2,
+        };
+        search.set_text("a目录bc");
+        assert!(search.grab_focus());
+        let editor = focus().downcast::<gtk::Text>().unwrap();
+        let saved = || MenuEdit {
+            target,
+            editor: editor.downgrade(),
+        };
+
+        // The SearchEntry delegate exposes sorted bounds. GtkText owns the
+        // directed selection that determines how the next keystroke edits it.
+        let endpoints = || (editor.selection_bound(), editor.position());
+        for (anchor, cursor) in [(3, 1), (1, 3)] {
+            search.select_region(anchor, cursor);
+            assert_eq!(endpoints(), (anchor, cursor));
+            assert!(menu.grab_focus());
+            saved().restore(&win, &menu, Some(target));
+            assert_eq!(focus(), editor);
+            assert_eq!(search.selection_bounds(), Some((1, 3)));
+            assert_eq!(endpoints(), (anchor, cursor));
+        }
+
+        assert!(menu.grab_focus());
+        let toggle = focus();
+        for current in [
+            None,
+            Some(Target { tab: 3, ..target }),
+            Some(Target { pane: 1, ..target }),
+            Some(Target {
+                window: 4,
+                ..target
+            }),
+        ] {
+            saved().restore(&win, &menu, current);
+            assert_eq!(focus(), toggle);
+        }
+        search.set_sensitive(false);
+        saved().restore(&win, &menu, Some(target));
+        assert_eq!(focus(), toggle);
+        search.set_sensitive(true);
+        search.set_visible(false);
+        saved().restore(&win, &menu, Some(target));
+        assert_eq!(focus(), toggle);
+        search.set_visible(true);
+        assert!(other.grab_focus());
+        let active = focus();
+        saved().restore(&win, &menu, Some(target));
+        assert_eq!(focus(), active);
+        win.destroy();
     }
 }

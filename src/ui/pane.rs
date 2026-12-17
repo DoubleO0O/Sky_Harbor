@@ -78,6 +78,20 @@ impl PaneUi {
         clear(&self.body);
         self.body.append(child)
     }
+    fn hide_search(&self) {
+        // A hidden GtkText can miss focus-out and keep its input method
+        // active when this pane reuses the editor for a different tab.
+        if self
+            .search
+            .root()
+            .and_then(|root| root.focus())
+            .is_some_and(|focus| focus == self.search || focus.is_ancestor(&self.search))
+        {
+            self.body.grab_focus();
+        }
+        self.search.set_visible(false);
+    }
+
     pub fn find(&self) {
         if self.search.is_sensitive() {
             self.search.set_visible(true);
@@ -352,7 +366,11 @@ impl Desktop {
             if ui.search.text().as_str() != tab.query {
                 ui.search.set_text(&tab.query)
             }
-            ui.search.set_visible(!tab.query.is_empty());
+            if tab.query.is_empty() {
+                ui.hide_search();
+            } else {
+                ui.search.set_visible(true);
+            }
         }
         ui.search.set_sensitive(tab.place.path().is_some());
         ui.back.set_sensitive(tab.can_back());
@@ -533,7 +551,7 @@ impl Desktop {
             return;
         };
         if ui.search.is_visible() {
-            ui.search.set_visible(false);
+            ui.hide_search();
             ui.search.set_text("");
             self.search(id, n, "");
         } else if ui.busy.is_spinning() {
