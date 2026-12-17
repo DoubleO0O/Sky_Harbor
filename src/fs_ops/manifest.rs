@@ -181,12 +181,12 @@ impl Manifest {
         }
         Ok(Published { path, root })
     }
-    pub fn check_published(&self, destination: &Path) -> Result<(), Failure> {
+    pub fn check_published(&self, destination: &Path) -> Result<Stamp, Failure> {
         let published = self.publication(destination)?;
         for entry in &self.entries {
             published.checked_path(entry)?;
         }
-        Ok(())
+        Ok(published.root)
     }
     pub fn check_stage(&self, payload: &Path, control: &Control) -> Result<(), Failure> {
         for entry in &self.entries {
@@ -214,10 +214,11 @@ impl Manifest {
         from: &Parent,
         to: &Parent,
         control: &Control,
-    ) -> Result<(), Failure> {
+    ) -> Result<Stamp, Failure> {
         self.check_source(source, control)?;
         let published = self.verify_move_target(destination, control)?;
-        self.retire_verified(source, &published, from, to, control)
+        self.retire_verified(source, &published, from, to, control)?;
+        Ok(published.root)
     }
 
     fn verify_move_target<'a>(

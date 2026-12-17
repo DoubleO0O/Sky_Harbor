@@ -2,7 +2,7 @@ mod address;
 use super::{Desktop, Id, widgets::*};
 use gtk::{gdk, gio, glib, prelude::*};
 use sky_harbor::{
-    fs_ops::{Control, DirectoryId},
+    fs_ops::{Control, DirectoryId, Stamp},
     navigation::{Place, Target},
 };
 use std::{
@@ -256,8 +256,22 @@ impl Desktop {
         press.set_button(0);
         press.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = self.weak.clone();
-        press.connect_pressed(move |_, _, _, _| {
+        press.connect_pressed(move |press, _, x, y| {
             if let Some(app) = weak.upgrade() {
+                // A list can move relative to a stationary pointer as the
+                // first sorted batches arrive. Decide at capture time where
+                // the press started, before the view can start a rubberband.
+                if press.current_button() == gdk::BUTTON_PRIMARY
+                    && let Some(pane) = app.pane_ui(id, n)
+                    && let Some(view) = pane.view.borrow().clone()
+                {
+                    let blank = row_under_pointer(press, x, y).is_none();
+                    if let Some(list) = view.downcast_ref::<gtk::ListView>() {
+                        list.set_enable_rubberband(blank);
+                    } else if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
+                        grid.set_enable_rubberband(blank);
+                    }
+                }
                 app.focus_pane(id, n)
             }
         });
@@ -574,8 +588,8 @@ impl Desktop {
                         .file_name()
                         .ok_or_else(|| std::io::Error::other("无效路径"))?;
                     let selected = parent.join(leaf);
-                    std::fs::symlink_metadata(&selected)?;
-                    Ok((parent, Some(selected)))
+                    let stamp = Stamp::read(&selected)?;
+                    Ok((parent, Some((selected, stamp))))
                 }
             },
             move |d, result: std::io::Result<_>| {

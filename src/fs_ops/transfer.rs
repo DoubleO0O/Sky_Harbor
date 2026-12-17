@@ -26,6 +26,9 @@ pub struct Transfer {
 #[derive(Debug, Clone)]
 pub struct Receipt {
     pub path: PathBuf,
+    /// Identity observed at publication, before another writer can replace
+    /// the result and a later UI refresh reads the same name.
+    pub published: Stamp,
     pub bytes: u64,
     pub source_removed: bool,
     /// Previous target retained after an explicitly approved replacement.
@@ -182,9 +185,10 @@ impl Transfer {
             match publish_new(&source, &requested, self.collision, control) {
                 Ok(path) => {
                     let public = to.public(&path)?;
-                    if !Stamp::read(&path).is_ok_and(|s| s.same_after_rename(before)) {
-                        return Err(partial(&public, None, Failure::Changed));
-                    }
+                    let published = Stamp::read(&path)
+                        .ok()
+                        .filter(|s| s.same_after_rename(before))
+                        .ok_or_else(|| partial(&public, None, Failure::Changed))?;
                     to.sync()
                         .and_then(|_| from.sync())
                         .map_err(|e| partial(&public, None, e))?;
@@ -193,6 +197,7 @@ impl Transfer {
                         .map_err(|e| partial(&public, None, e))?;
                     return Ok(Outcome::Done(Receipt {
                         path: public,
+                        published,
                         bytes: 0,
                         source_removed: true,
                         backup: None,
@@ -248,19 +253,21 @@ impl Transfer {
         to.verify()
             .and_then(|_| from.verify())
             .map_err(|e| partial(&public, backup.clone(), e))?;
-        if move_item {
-            manifest
+        let published = if move_item {
+            let stamp = manifest
                 .retire(&source, &path, &from, &to, control)
                 .map_err(|err| interrupted_move(&public, backup.clone(), err))?;
             from.sync()
                 .map_err(|e| partial(&public, backup.clone(), e))?;
+            stamp
         } else {
             manifest
                 .check_published(&path)
-                .map_err(|e| partial(&public, backup.clone(), e))?;
-        }
+                .map_err(|e| partial(&public, backup.clone(), e))?
+        };
         Ok(Outcome::Done(Receipt {
             path: public,
+            published,
             bytes: manifest.bytes,
             source_removed: move_item,
             backup,

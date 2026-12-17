@@ -15,6 +15,58 @@ fn transfer(src: &Path, dst: &Path, op: Operation, labels: bool) -> Job {
 }
 
 #[test]
+fn outcomes_pin_each_published_item_instead_of_resolving_its_name_on_refresh() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source");
+    let moving = root.join("moving");
+    fs::write(&source, b"first").unwrap();
+    fs::write(&moving, b"moved").unwrap();
+    let create = |name: &str, directory| Job::Create {
+        folder: root.to_owned(),
+        id: DirectoryId::read(root).unwrap(),
+        name: name.into(),
+        directory,
+    };
+    let report = jobs::run(
+        vec![
+            create("created", false),
+            create("folder", true),
+            transfer(&source, &root.join("copy"), Operation::Copy, false),
+            transfer(&moving, &root.join("renamed"), Operation::Move, false),
+            Job::Trash {
+                source: source.clone(),
+                stamp: Stamp::read(&source).unwrap(),
+            },
+        ],
+        &Trash::in_data_dir(root),
+        &root.join("catalog.json"),
+        &Control::default(),
+        |_| {},
+        |_| panic!("No conflicts expected"),
+    );
+    assert_eq!(report.completed, 5, "{report:?}");
+    assert_eq!(report.records.len(), 5);
+    for record in &report.records {
+        let Ok(Outcome::Done(item)) = &record.result else {
+            panic!("{record:?}")
+        };
+        assert_eq!(Stamp::read(&item.path).unwrap(), item.published);
+        if record.trashed {
+            continue;
+        }
+        let backup = item.path.with_extension("original");
+        fs::rename(&item.path, &backup).unwrap();
+        if backup.is_dir() {
+            fs::create_dir(&item.path).unwrap();
+        } else {
+            fs::copy(&backup, &item.path).unwrap();
+        }
+        assert_ne!(Stamp::read(&item.path).unwrap(), item.published);
+    }
+}
+
+#[test]
 fn a_cancelled_queue_keeps_completed_skipped_and_unstarted_items_distinct() {
     let dir = tempdir().unwrap();
     let home = dir.path();

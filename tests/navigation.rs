@@ -1,13 +1,57 @@
+use sky_harbor::fs_ops::Stamp;
 use sky_harbor::navigation::*;
 use sky_harbor::storage;
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     fs,
     os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::PathBuf,
 };
 use tempfile::tempdir;
+
+fn sample_stamp() -> Stamp {
+    let d = tempdir().unwrap();
+    Stamp::read(d.path()).unwrap()
+}
+
+#[test]
+fn locate_binds_each_selected_file_to_the_generation_seen_by_the_worker() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join(OsString::from_vec(b"raw-\xff".to_vec()));
+    let stable = dir.path().join("stable");
+    fs::write(&file, b"before").unwrap();
+    fs::write(&stable, b"keep").unwrap();
+    let initial = Stamp::read(&file).unwrap();
+    let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+    let mut browser = Browser::default();
+    let inspect = || {
+        let mut locations = Locations::inspect([file.clone(), stable.clone()], false);
+        assert!(locations.missing.is_empty());
+        assert_eq!(locations.groups.len(), 1);
+        locations.groups.pop().unwrap()
+    };
+    let (folder, observed) = inspect();
+    let target = browser.locate(Place::folder(folder), observed);
+    let other = browser.new_tab(target.window, Place::Home).unwrap();
+    fs::rename(&file, dir.path().join("original")).unwrap();
+    fs::write(&file, b"change").unwrap();
+    fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+    assert_eq!(browser.resolve(target.window), Some(other));
+    let replacement = Stamp::read(&file).unwrap();
+    assert_eq!(initial.length, replacement.length);
+    assert_ne!(initial.inode, replacement.inode);
+    let selection = &browser.tab_mut(target).unwrap().selected;
+    assert_eq!(selection.get(&file), Some(&initial));
+    assert_ne!(selection.get(&file), Some(&replacement));
+    assert_eq!(selection.get(&stable), Some(&Stamp::read(&stable).unwrap()));
+    // A new, explicit request may select the replacement in the same tab.
+    let (folder, observed) = inspect();
+    assert_eq!(browser.locate(Place::folder(folder), observed), target);
+    assert_eq!(
+        browser.tab_mut(target).unwrap().selected.get(&file),
+        Some(&replacement)
+    );
+}
 
 #[test]
 fn scope_reuses_a_directory_even_in_another_window_and_pane() {
@@ -42,7 +86,7 @@ fn scope_reuses_a_directory_even_in_another_window_and_pane() {
     let second = browser.new_window(Place::Home);
     assert_eq!(browser.locate(Place::folder(&a), items.clone()), t);
     assert_eq!(browser.locate(Place::folder(&a), items), t);
-    assert_eq!(browser.locate(Place::folder(&b), BTreeSet::new()), right);
+    assert_eq!(browser.locate(Place::folder(&b), Selection::new()), right);
     assert_eq!(browser.windows.len(), 2);
     assert_eq!(browser.window(t.window).unwrap().pane().tabs.len(), 1);
     assert_eq!(
@@ -78,7 +122,7 @@ fn history_clears_stale_selection_and_branches_after_back() {
     let t = b.new_window(Place::Home);
     let tab = b.tab_mut(t).unwrap();
     tab.visit(Place::folder("/a"));
-    tab.selected.insert("/a/b".into());
+    tab.selected.insert("/a/b".into(), sample_stamp());
     tab.query = "xxx".into();
     tab.visit(Place::folder("/b"));
     assert!(tab.selected.is_empty());
@@ -133,7 +177,7 @@ fn same_named_replacement_volume_does_not_reuse_an_offline_tab() {
         }),
     };
     let previous = b.new_window(place("volume-A"));
-    let other = b.locate(place("volume-B"), BTreeSet::new());
+    let other = b.locate(place("volume-B"), Selection::new());
     assert_ne!(previous, other);
     assert_eq!(b.tab_mut(previous).unwrap().place, place("volume-A"));
     assert!(
@@ -142,7 +186,7 @@ fn same_named_replacement_volume_does_not_reuse_an_offline_tab() {
             .pane_mut()
             .activate(previous.tab)
     );
-    assert_eq!(b.locate(place("volume-B"), BTreeSet::new()), other);
+    assert_eq!(b.locate(place("volume-B"), Selection::new()), other);
 }
 #[test]
 fn failed_state_transaction_leaves_last_saved_version_untouched() {
@@ -164,8 +208,9 @@ fn published_moves_update_selection_history_and_closed_tabs_without_rebinding_an
     let w = target.window;
     let item = b.tab_mut(target).unwrap();
     item.visit(Place::folder("/old/source/photos"));
+    let seen = sample_stamp();
     item.selected
-        .insert(PathBuf::from("/old/source/photos/pic"));
+        .insert(PathBuf::from("/old/source/photos/pic"), seen);
     let closed = b.new_tab(w, Place::folder("/old/source/docs")).unwrap();
     b.window_mut(w).unwrap().pane_mut().close(closed.tab);
     let offline = Place::Directory {
@@ -184,7 +229,7 @@ fn published_moves_update_selection_history_and_closed_tabs_without_rebinding_an
     assert_eq!(tab.place, Place::folder("/new/place/photos"));
     assert_eq!(
         tab.selected,
-        [PathBuf::from("/new/place/photos/pic")].into()
+        [(PathBuf::from("/new/place/photos/pic"), seen)].into()
     );
     assert!(tab.go_back());
     assert_eq!(tab.place, Place::folder("/new/place"));
@@ -277,7 +322,8 @@ fn login_snapshot_copies_only_persisted_fields_and_keeps_volume_identity() {
     assert!(b.only_home());
     let tab = b.tab_mut(first).unwrap();
     tab.visit(Place::folder("/project"));
-    tab.selected.insert("/project/large-selection".into());
+    tab.selected
+        .insert("/project/large-selection".into(), sample_stamp());
     tab.query = "private".to_string();
     tab.show_hidden = true;
     tab.view = View::Icons;

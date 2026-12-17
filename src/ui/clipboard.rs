@@ -195,18 +195,17 @@ impl Desktop {
             return;
         }
         self.clipboard.replace(Some(offer));
-        self.alert(
+        let action = if cut { "移动" } else { "复制" };
+        self.clipboard_hint(
             id,
-            &format!(
-                "已{} {count} 项，打开目标文件夹后按 Ctrl+V",
-                if cut { "剪切" } else { "复制" }
-            ),
+            &format!("剪贴板中有 {count} 项，按 Ctrl+V {action}到目标文件夹"),
         )
     }
     pub(super) fn paste(&self, id: Id, copy_labels: bool) {
         let (Some(ui), Some(dest)) = (self.ui(id), self.folder(id)) else {
             return;
         };
+        self.dismiss_clipboard_hints();
         let clipboard = ui.win.clipboard();
         let local = self
             .clipboard
@@ -403,6 +402,7 @@ impl Desktop {
                 return None;
             }
             let content = offer.content.clone();
+            app.dismiss_clipboard_hints();
             app.drag.replace(Some(offer));
             Some(content)
         });
@@ -431,6 +431,7 @@ impl Desktop {
             let Some(dest) = app.folder_at(id, n) else {
                 return false;
             };
+            app.dismiss_clipboard_hints();
             let folder = if let Some(row) = &row {
                 let Some(obj) = row
                     .upgrade()

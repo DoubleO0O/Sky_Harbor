@@ -165,18 +165,23 @@ pub fn child(parent: &Path, name: &OsStr) -> Result<PathBuf, Failure> {
 
 pub fn create(parent: &Path, name: &OsStr, directory: bool) -> Result<PathBuf, Failure> {
     let path = child(parent, name)?;
+    create_leaf(&path, directory)?;
+    Ok(path)
+}
+
+fn create_leaf(path: &Path, directory: bool) -> Result<Option<File>, Failure> {
     let result = if directory {
-        fs::create_dir(&path)
+        fs::create_dir(path).map(|()| None)
     } else {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)
-            .map(|_| ())
+            .open(path)
+            .map(Some)
     };
     match result {
-        Ok(()) => Ok(path),
+        Ok(file) => Ok(file),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             Err(Failure::Conflict(Stamp::read(path)?))
         }
@@ -191,20 +196,39 @@ pub fn create_checked(
     name: &OsStr,
     directory: bool,
 ) -> Result<PathBuf, Failure> {
+    create_observed(parent, expected, name, directory).map(|(path, _)| path)
+}
+
+pub(crate) fn create_observed(
+    parent: &Path,
+    expected: DirectoryId,
+    name: &OsStr,
+    directory: bool,
+) -> Result<(PathBuf, Stamp), Failure> {
     let public = child(parent, name)?;
     let pin = pin::Parent::open(parent, Some(expected))?;
     let path = pin.entry(&public)?;
-    let anchored = path.parent().ok_or(Failure::InvalidName)?;
-    create(anchored, name, directory)?;
-    pin.sync()
-        .map_err(Failure::from)
-        .and_then(|_| pin.verify())
-        .map_err(|err| Failure::Published {
-            destination: public.clone(),
-            recovery: None,
-            reason: err.to_string(),
-        })?;
-    Ok(public)
+    let file = create_leaf(&path, directory)?;
+    let observed = (|| {
+        let metadata = match file {
+            Some(file) => file.metadata()?,
+            None => fs::symlink_metadata(&path)?,
+        };
+        if metadata.is_dir() != directory {
+            return Err(Failure::Changed);
+        }
+        let stamp = Stamp::from_metadata(&metadata);
+        pin.sync()?;
+        pin.verify()?;
+        stamp.verify(&path)?;
+        Ok(stamp)
+    })();
+    let stamp = observed.map_err(|err| Failure::Published {
+        destination: public.clone(),
+        recovery: None,
+        reason: err.to_string(),
+    })?;
+    Ok((public, stamp))
 }
 
 /// Resolve the parent while preserving the last component even for dangling links.

@@ -35,6 +35,7 @@ pub(super) struct WindowUi {
     view: gtk::Button,
     split: gtk::Button,
     serial: Cell<u64>,
+    clipboard_hint: Cell<bool>,
 }
 impl WindowUi {
     fn adapt(&self, width: i32) {
@@ -287,6 +288,7 @@ impl Desktop {
             view,
             split,
             serial: Cell::new(0),
+            clipboard_hint: Cell::new(false),
         });
         let weak = Rc::downgrade(&ui);
         ui.win.connect_realize(move |w| {
@@ -508,7 +510,21 @@ impl Desktop {
         self.save(snapshot);
     }
     pub(super) fn alert(&self, id: Id, text: &str) {
+        self.show_notice(id, text, false);
+    }
+    pub(super) fn clipboard_hint(&self, id: Id, text: &str) {
+        self.show_notice(id, text, true);
+    }
+    pub(super) fn dismiss_clipboard_hints(&self) {
+        for ui in self.windows.borrow().values() {
+            if ui.clipboard_hint.replace(false) {
+                ui.notice.set_visible(false);
+            }
+        }
+    }
+    fn show_notice(&self, id: Id, text: &str, clipboard_hint: bool) {
         let Some(ui) = self.ui(id) else { return };
+        ui.clipboard_hint.set(clipboard_hint);
         ui.notice.set_text(text);
         ui.notice.set_tooltip_text(Some(text));
         ui.notice.set_visible(true);

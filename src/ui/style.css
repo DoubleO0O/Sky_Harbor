@@ -135,8 +135,20 @@ window.harbor, .harbor .pane, .harbor listview, .harbor gridview {
 .harbor .small, .harbor .tags, .harbor .file-detail { color: @harbor_muted; font-size: 12px; }
 .harbor .directory { padding: 5px 10px; }
 .harbor .directory > row, .harbor .directory > child { border-radius: 7px; color: @harbor_ink; padding: 0; }
-.harbor .directory > row:hover, .harbor .directory > child:hover { background: @harbor_hover; }
-.harbor .directory > row:selected, .harbor .directory > child:selected { background: @harbor_select; color: @harbor_ink; }
+/* Reserve the filled background for an actual selection. Pointer feedback
+   stays on the edge and icon without shifting the row or tinting its text. */
+.harbor .directory > row:hover, .harbor .directory > child:hover {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px alpha(@harbor_accent, .45);
+}
+.harbor .directory > row:hover .file-row image, .harbor .directory > child:hover .file-tile image {
+  color: @harbor_accent;
+}
+.harbor .directory > row:selected, .harbor .directory > child:selected {
+  background: @harbor_select;
+  color: @harbor_ink;
+  box-shadow: none;
+}
 .harbor .file-row { min-height: 30px; padding: 5px 18px 5px 12px; }
 .harbor .file-tile { min-width: 110px; min-height: 90px; padding: 15px 5px; }
 .harbor .file-row image, .harbor .file-tile image { color: #657997; }

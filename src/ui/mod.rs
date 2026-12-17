@@ -259,6 +259,12 @@ impl Desktop {
         provider.load_from_string(include_str!("style.css"));
         if let Some(display) = gtk::gdk::Display::default() {
             accent::install(&display);
+            let weak = self.weak.clone();
+            display.clipboard().connect_changed(move |_| {
+                if let Some(d) = weak.upgrade() {
+                    d.dismiss_clipboard_hints();
+                }
+            });
             gtk::style_context_add_provider_for_display(
                 &display,
                 &provider,
@@ -398,7 +404,7 @@ impl Desktop {
                     browser.locate(place, selection)
                 };
                 if let Some(t) = browser.tab_mut(target)
-                    && t.selected.iter().any(|path| {
+                    && t.selected.keys().any(|path| {
                         path.file_name()
                             .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
                     })

@@ -14,11 +14,10 @@ use sky_harbor::{
         Control, DirectoryId,
         trash::{Entry, Trash},
     },
-    navigation::{Place, Tab, Target, View},
+    navigation::{Place, Selection, Tab, Target, View},
 };
 use std::{
     cell::Cell,
-    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{self, SyncSender, TryRecvError},
@@ -134,6 +133,16 @@ pub(super) fn selected(model: &gtk::MultiSelection) -> Vec<FileRow> {
     let bits = model.selection();
     (0..bits.size() as u32)
         .filter_map(|i| item_at(model, bits.nth(i)))
+        .collect()
+}
+fn selected_stamps(model: &gtk::MultiSelection) -> Selection {
+    let bits = model.selection();
+    (0..bits.size() as u32)
+        .filter_map(|i| {
+            let obj = model.item(bits.nth(i))?.downcast::<BoxedAnyObject>().ok()?;
+            let row = obj.borrow::<FileRow>();
+            Some((row.item.path.clone(), row.item.stamp))
+        })
         .collect()
 }
 fn size(value: &FileRow) -> String {
@@ -357,8 +366,32 @@ fn stats(ui: &PaneUi, selection: &gtk::MultiSelection, miss: usize) {
     }
     ui.status.set_text(&text);
 }
+
+// A new Wayland window can paint at its requested size before the compositor
+// tiles it. Read immediately, but don't expose clickable rows at the temporary
+// coordinates. Already mapped panes can replace their contents straight away.
+fn initial_layout(ui: &PaneUi) -> impl Fn() -> bool + use<> {
+    let ready = Rc::new(Cell::new(ui.root.is_mapped()));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    if !ready.get() {
+        let settled = ready.clone();
+        let last = Cell::new(None);
+        ui.root.add_tick_callback(move |widget, _| {
+            let size = (widget.width(), widget.height());
+            let stable = last.replace(Some(size)) == Some(size);
+            if (size.0 > 0 && size.1 > 0 && stable) || Instant::now() >= deadline {
+                settled.set(true);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    // A hidden window may not receive frame ticks. Don't strand its reader.
+    move || ready.get() || Instant::now() >= deadline
+}
+
 impl Desktop {
-    pub(super) fn listing(&self, target: Target, tab: Tab, ui: &Rc<PaneUi>) {
+    pub(super) fn listing(&self, target: Target, mut tab: Tab, ui: &Rc<PaneUi>) {
         let original = !tab.query.is_empty() || !matches!(tab.place, Place::Directory { .. });
         let compact = ui.root.has_css_class("compact");
         let tiles = tab.view == View::Icons;
@@ -482,8 +515,7 @@ impl Desktop {
                     .set(p.selection_revision.get().wrapping_add(1));
                 changed.set(true);
                 stats(&p, model, misses.get());
-                let selected: BTreeSet<_> =
-                    selected(model).into_iter().map(|f| f.item.path).collect();
+                let selected = selected_stamps(model);
                 if let Some(tab) = d.browser.borrow_mut().tab_mut(target) {
                     tab.selected = selected;
                 }
@@ -493,7 +525,7 @@ impl Desktop {
         let task = ui.task.borrow().clone();
         let catalog = self.catalog.borrow().clone();
         let trash = self.trash.clone();
-        let wanted = tab.selected.clone();
+        let wanted = std::mem::take(&mut tab.selected);
         let searching = !tab.query.is_empty();
         let place = tab.place.clone();
         let hidden = tab.show_hidden;
@@ -511,6 +543,7 @@ impl Desktop {
         let weak = self.weak.clone();
         let panel = Rc::downgrade(ui);
         let mut started = false;
+        let laid_out = initial_layout(ui);
         glib::timeout_add_local(Duration::from_millis(8), move || {
             let (Some(d), Some(p)) = (weak.upgrade(), panel.upgrade()) else {
                 return glib::ControlFlow::Break;
@@ -518,8 +551,8 @@ impl Desktop {
             if p.serial.get() != generation {
                 return glib::ControlFlow::Break;
             }
-            // Keep the pressed row still until GTK has finished the gesture.
-            if started && p.holding_row() {
+            // Do not replace the placeholder or reorder a pressed row mid-gesture.
+            if (!started && !laid_out()) || p.holding_row() {
                 return glib::ControlFlow::Continue;
             }
             let start = Instant::now();
@@ -568,19 +601,19 @@ impl Desktop {
                         }
                         if !wanted.is_empty() && !changed.get() {
                             let mut first = None;
-                            let mut actual = BTreeSet::new();
+                            let mut actual = Selection::new();
                             binding.set(true);
                             for i in 0..selection.n_items() {
                                 if let Some(obj) =
                                     selection.item(i).and_downcast::<BoxedAnyObject>()
                                 {
                                     let item = obj.borrow::<FileRow>();
-                                    if wanted.contains(&item.item.path) {
+                                    if wanted.get(&item.item.path) == Some(&item.item.stamp) {
                                         if first.is_none() {
                                             first = Some(i)
                                         }
                                         selection.select_item(i, false);
-                                        actual.insert(item.item.path.clone());
+                                        actual.insert(item.item.path.clone(), item.item.stamp);
                                     }
                                 }
                             }

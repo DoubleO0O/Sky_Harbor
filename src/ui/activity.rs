@@ -3,7 +3,7 @@ use gtk::{gio, glib, prelude::*};
 use sky_harbor::{
     fs_ops::{Control, Failure, Outcome},
     jobs::{self, Conflict, Decision, Job, Progress, Report},
-    navigation::{Place, Target},
+    navigation::{Place, Selection, Target},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -452,7 +452,7 @@ impl Desktop {
             self.catalog.replace(catalog);
         }
         let mut affected = BTreeSet::<PathBuf>::new();
-        let mut highlight = BTreeSet::new();
+        let mut highlight = Selection::new();
         let mut changes = std::collections::BTreeMap::new();
         for record in finished.report.records {
             affected.extend(record.source.parent().map(PathBuf::from));
@@ -462,7 +462,7 @@ impl Desktop {
                     if r.source_removed {
                         changes.insert(record.source, r.path.clone());
                     }
-                    highlight.insert(r.path);
+                    highlight.insert(r.path, r.published);
                 }
             } else if let Err(Failure::Published { destination, .. }) = record.result {
                 affected.extend(destination.parent().map(PathBuf::from));
@@ -477,7 +477,7 @@ impl Desktop {
                 && let Some(tab) = b.tab_mut(target)
                 && let Some(parent) = tab.place.path()
             {
-                highlight.retain(|p| p.parent() == Some(parent));
+                highlight.retain(|p, _| p.parent() == Some(parent));
                 if !highlight.is_empty() {
                     tab.selected = highlight;
                 }

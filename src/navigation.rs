@@ -1,15 +1,18 @@
 //! Browser operations are independent of GTK. One frontmost window is the
 //! preferred recipient, but an existing directory in either pane wins.
-use crate::storage;
+use crate::{fs_ops::Stamp, storage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
 pub type WindowId = u64;
 pub type TabId = u64;
+/// A transient selection belongs to the objects that were actually observed.
+/// The same pathname may refer to a different object when the tab is redrawn.
+pub type Selection = BTreeMap<PathBuf, Stamp>;
 const HISTORY: usize = 80;
 const CLOSED: usize = 20;
 
@@ -96,7 +99,7 @@ pub struct Tab {
     pub view: View,
     pub show_hidden: bool,
     #[serde(skip)]
-    pub selected: BTreeSet<PathBuf>,
+    pub selected: Selection,
     #[serde(skip)]
     pub query: String,
     #[serde(skip)]
@@ -111,7 +114,7 @@ impl Tab {
             place,
             view: View::List,
             show_hidden: false,
-            selected: BTreeSet::new(),
+            selected: Selection::new(),
             query: String::new(),
             back: VecDeque::new(),
             forward: Vec::new(),
@@ -321,7 +324,7 @@ pub struct Target {
 }
 #[derive(Debug, Default)]
 pub struct Locations {
-    pub groups: Vec<(PathBuf, BTreeSet<PathBuf>)>,
+    pub groups: Vec<(PathBuf, Selection)>,
     pub missing: Vec<PathBuf>,
 }
 impl Locations {
@@ -329,16 +332,22 @@ impl Locations {
     /// not an instruction to manufacture a tab, a selection or a new window.
     pub fn inspect(paths: impl IntoIterator<Item = PathBuf>, show_folders: bool) -> Self {
         let mut missing = vec![];
-        let mut dirs: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut dirs: BTreeMap<PathBuf, Selection> = BTreeMap::new();
         for p in paths {
-            if !p.is_absolute() || fs::symlink_metadata(&p).is_err() {
+            if !p.is_absolute() {
                 missing.push(p);
                 continue;
             }
+            let Ok(stamp) = Stamp::read(&p) else {
+                missing.push(p);
+                continue;
+            };
             if show_folders && p.is_dir() {
                 dirs.entry(p).or_default();
             } else if !show_folders && let Some(parent) = p.parent() {
-                dirs.entry(parent.to_path_buf()).or_default().insert(p);
+                dirs.entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(p, stamp);
             } else {
                 missing.push(p)
             }
@@ -428,7 +437,7 @@ impl Browser {
                     if tab.place.path().is_none_or(|p| folder(p) == tab.place) {
                         tab.selected = std::mem::take(&mut tab.selected)
                             .into_iter()
-                            .map(|p| mapped(&p).unwrap_or(p))
+                            .map(|(p, stamp)| (mapped(&p).unwrap_or(p), stamp))
                             .collect();
                     }
                     rebase(&mut tab.place);
@@ -541,7 +550,7 @@ impl Browser {
         None
     }
     /// Reuses an existing tab across both panes and all open windows.
-    pub fn locate(&mut self, place: Place, selection: BTreeSet<PathBuf>) -> Target {
+    pub fn locate(&mut self, place: Place, selection: Selection) -> Target {
         let existing = self.find_place(&place);
         let target = existing
             .or_else(|| self.active.and_then(|w| self.new_tab(w, place.clone())))

@@ -29,7 +29,7 @@ pub struct Entry {
     pub deletion_date: String,
     info: PathBuf,
     info_stamp: Stamp,
-    payload_stamp: Stamp,
+    pub(crate) payload_stamp: Stamp,
     info_directory: DirectoryId,
     files_directory: DirectoryId,
 }

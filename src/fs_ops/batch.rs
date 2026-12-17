@@ -11,7 +11,7 @@ pub struct BatchItem {
 
 pub enum BatchUpdate {
     Progress { index: usize, bytes: u64 },
-    Finished(BatchItem),
+    Finished(Box<BatchItem>),
 }
 
 /// Every item, even an unstarted cancelled one, has a terminal result.
@@ -21,11 +21,11 @@ pub fn execute_batch(tasks: Vec<Transfer>, control: &Control, mut notify: impl F
         let outcome = task.run_observed(control, |bytes| {
             notify(BatchUpdate::Progress { index, bytes })
         });
-        notify(BatchUpdate::Finished(BatchItem {
+        notify(BatchUpdate::Finished(Box::new(BatchItem {
             index,
             source: task.source,
             requested: task.requested,
             outcome,
-        }));
+        })));
     }
 }
