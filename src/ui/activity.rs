@@ -1,7 +1,7 @@
 use super::{Desktop, Id, widgets::*};
 use gtk::{gio, glib, prelude::*};
 use sky_harbor::{
-    fs_ops::{Control, Failure, Outcome},
+    fs_ops::{Control, Failure, Outcome, Stamp},
     jobs::{self, Conflict, Decision, Job, Progress, Report},
     navigation::{Place, Selection, Target},
 };
@@ -78,6 +78,15 @@ struct Finished {
     detail: String,
     summary: String,
 }
+fn conflict_description(stamp: Stamp) -> String {
+    let kind = stamp.kind_name();
+    match stamp.regular_file_size() {
+        None => kind.to_owned(),
+        Some(n) if n < 1024 => format!("{kind}    {n} B"),
+        Some(n) => format!("{kind}    {}（{n} 字节）", bytes(n)),
+    }
+}
+
 fn describe(title: &str, report: Report) -> Finished {
     let mut summary = format!("{title}  ·  完成 {} 项", report.completed);
     if report.skipped > 0 {
@@ -405,10 +414,8 @@ impl Desktop {
             ("已有目标", &c.requested, c.existing),
         ] {
             let content = format!(
-                "{}    {}    {}\n{}",
-                desc,
-                stamp.kind_name(),
-                bytes(stamp.length),
+                "{desc}    {}\n{}",
+                conflict_description(stamp),
                 printable(path)
             );
             let l = label(&content, "");
@@ -505,5 +512,44 @@ impl Desktop {
         }
         self.refresh_devices();
         self.indicate(target.window, &finished.summary, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stamp, conflict_description};
+    use std::{fs::File, os::unix::fs::symlink, os::unix::net::UnixListener};
+
+    #[test]
+    fn show_exact_lengths_even_when_rounded_sizes_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        for (length, expected) in [
+            (0, "文件    0 B"),
+            (1023, "文件    1023 B"),
+            (1024, "文件    1.0 KiB（1024 字节）"),
+            (1025, "文件    1.0 KiB（1025 字节）"),
+            (4_294_967_297, "文件    4.0 GiB（4294967297 字节）"),
+        ] {
+            file.set_len(length).unwrap();
+            assert_eq!(conflict_description(Stamp::read(&path).unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn omit_metadata_lengths_without_following_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let socket = root.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let link = root.join("link");
+        symlink("file", &link).unwrap();
+        let describe = |path| conflict_description(Stamp::read(path).unwrap());
+        assert_eq!(describe(root), "文件夹");
+        assert_eq!(describe(&socket), "特殊项目");
+        assert_eq!(describe(&link), "符号链接");
+        File::create(root.join("file")).unwrap().set_len(9).unwrap();
+        assert_eq!(describe(&link), "符号链接");
     }
 }

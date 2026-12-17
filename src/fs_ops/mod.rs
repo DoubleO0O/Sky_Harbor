@@ -45,6 +45,12 @@ impl Stamp {
     pub fn read(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::from_metadata(&fs::symlink_metadata(path)?))
     }
+    /// A directory entry's metadata length is not the size of its contents.
+    /// Only a regular file has a byte length suitable for a file comparison.
+    pub fn regular_file_size(self) -> Option<u64> {
+        use rustix::fs::FileType;
+        (FileType::from_raw_mode(self.mode) == FileType::RegularFile).then_some(self.length)
+    }
     pub fn kind_name(self) -> &'static str {
         use rustix::fs::FileType;
         match FileType::from_raw_mode(self.mode) {
