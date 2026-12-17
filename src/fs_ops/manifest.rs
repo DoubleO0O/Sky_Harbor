@@ -42,6 +42,7 @@ fn mount_id(path: &Path) -> Result<u64, Failure> {
 struct Entry {
     relative: PathBuf,
     source: Stamp,
+    source_links: u64,
     copy: Stamp,
     is_dir: bool,
     hash: Option<[u8; 32]>,
@@ -66,6 +67,72 @@ impl Published<'_> {
             return Err(Failure::Changed);
         }
         Ok(path)
+    }
+}
+
+/// Only our own unlink may advance the generation of a remaining alias.
+/// Hold that inode across the unlink and remember its new stamp and link count.
+#[derive(Default)]
+struct RetiredFiles {
+    remaining: HashMap<(u64, u64), (Stamp, u64)>,
+    buffer: Vec<u8>,
+}
+
+impl RetiredFiles {
+    fn remove(
+        &mut self,
+        entry: &Entry,
+        origin: &Path,
+        published: &Published<'_>,
+    ) -> Result<(), Failure> {
+        let key = (entry.source.device, entry.source.inode);
+        let root = entry.relative.as_os_str().is_empty();
+        let meta = fs::symlink_metadata(origin)?;
+        let node = Stamp::from_metadata(&meta);
+        let (expected, links) = self
+            .remaining
+            .remove(&key)
+            .unwrap_or((entry.source, entry.source_links));
+        let matches = if root {
+            expected.same_after_rename(node)
+        } else {
+            expected == node
+        };
+        if !matches || meta.nlink() != links {
+            return Err(Failure::Changed);
+        }
+
+        if links > 1 {
+            let pinned = open_input(origin, node)?;
+            published.checked_path(entry)?;
+            node.verify(origin)?;
+            fs::remove_file(origin)?;
+            let after = pinned.metadata()?;
+            let stamp = Stamp::from_metadata(&after);
+            if !node.same_after_rename(stamp) || after.nlink() != links - 1 {
+                return Err(Failure::Changed);
+            }
+            self.remaining.insert(key, (stamp, links - 1));
+            return Ok(());
+        }
+
+        // A root rename or an earlier unlink can mask a concurrent write in
+        // ctime, even when the writer restored mtime. Before losing the last
+        // name, compare the bytes with the digest captured during staging.
+        if (root || entry.source_links > 1)
+            && let Some(hash) = entry.hash
+        {
+            // Do not chase an appending writer during the committed cleanup.
+            let mut input = open_input(origin, node)?.take(node.length.saturating_add(1));
+            self.buffer.resize(BLOCK, 0);
+            if read_digest(&mut input, &Control::default(), &mut self.buffer)? != hash {
+                return Err(Failure::Changed);
+            }
+        }
+        published.checked_path(entry)?;
+        node.verify(origin)?;
+        fs::remove_file(origin)?;
+        Ok(())
     }
 }
 
@@ -108,7 +175,11 @@ pub fn sha256(path: &Path, control: &Control) -> Result<[u8; 32], Failure> {
     Ok(hash)
 }
 
-fn read_digest(file: &mut File, control: &Control, buffer: &mut [u8]) -> Result<[u8; 32], Failure> {
+fn read_digest(
+    file: &mut impl Read,
+    control: &Control,
+    buffer: &mut [u8],
+) -> Result<[u8; 32], Failure> {
     let mut h = Sha256::new();
     loop {
         control.check()?;
@@ -286,34 +357,27 @@ impl Manifest {
             from.sync()?;
             return Err(err);
         }
-        self.clear_retired(&holding, published)
-            .map_err(|_| recovery())
+        Self::clear_retired(&self.entries, &holding, published).map_err(|_| recovery())
     }
 
-    fn clear_retired(&self, holding: &Stage, published: &Published<'_>) -> Result<(), Failure> {
+    fn clear_retired<'a>(
+        entries: impl IntoIterator<Item = &'a Entry>,
+        holding: &Stage,
+        published: &Published<'_>,
+    ) -> Result<(), Failure> {
         // No interruptible work past this point. The stage owns only the
         // explicitly verified manifest. Unlisted entries can never be unlinked.
-        let mut unlinked = HashSet::new();
-        for entry in &self.entries {
+        let mut files = RetiredFiles::default();
+        for entry in entries {
             let (_parent, origin) = holding.pin_retired(&entry.relative)?;
-            published.checked_path(entry)?;
-            let node = Stamp::read(&origin)?;
             if entry.is_dir {
-                if !entry.source.same_node(node) {
+                published.checked_path(entry)?;
+                if !entry.source.same_node(Stamp::read(&origin)?) {
                     return Err(Failure::Changed);
                 }
                 fs::remove_dir(&origin)?;
             } else {
-                let key = (entry.source.device, entry.source.inode);
-                if !entry.source.same_after_rename(node)
-                    || (entry.source != node
-                        && !entry.relative.as_os_str().is_empty()
-                        && !unlinked.contains(&key))
-                {
-                    return Err(Failure::Changed);
-                }
-                fs::remove_file(&origin)?;
-                unlinked.insert(key);
+                files.remove(entry, &origin, published)?;
             }
         }
         Ok(())
@@ -537,6 +601,7 @@ impl Traversal<'_> {
                 .map_err(|_| Failure::Changed)?
                 .to_path_buf(),
             source: stamp,
+            source_links: meta.nlink(),
             copy,
             hash,
             is_dir: meta.is_dir(),
