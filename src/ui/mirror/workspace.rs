@@ -22,7 +22,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Workbench {
-    saved: RefCell<Option<Snapshot>>,
+    saved: RefCell<Option<Rc<Snapshot>>>,
     links: RefCell<BTreeMap<Id, Weak<Binding>>>,
     active: RefCell<Option<Active>>,
     operation: RefCell<Option<Rc<Control>>>,
@@ -40,6 +40,29 @@ impl Drop for Active {
 }
 
 impl Workbench {
+    // A pending-card poll can complete during a new restore. Retiring a
+    // hidden card keeps the on-disk snapshot ID, but changes the local copy.
+    // Opening a card can change only the set of live bindings.
+    fn matches_restore(&self, saved: &Rc<Snapshot>, known: &BTreeMap<Id, Weak<Binding>>) -> bool {
+        let links = self.links.borrow();
+        self.saved
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, saved))
+            && links.len() == known.len()
+            && known
+                .iter()
+                .all(|(id, binding)| links.get(id).is_some_and(|current| current.ptr_eq(binding)))
+    }
+    fn retire(&self, id: Id) -> Option<Session> {
+        self.links.borrow_mut().remove(&id);
+        if let Some(active) = self.active.borrow_mut().as_mut() {
+            active.plan.closed(id);
+        }
+        let mut saved = self.saved.borrow_mut();
+        let current = Rc::make_mut(saved.as_mut()?);
+        current.retire(id).then(|| current.id.clone())
+    }
     fn begin(&self) -> Option<Rc<Control>> {
         let mut op = self.operation.borrow_mut();
         if op.is_some() {
@@ -80,14 +103,14 @@ impl Desktop {
         self.session_path.with_file_name("workspace.json")
     }
     pub(in crate::ui) fn set_workspace(&self, saved: Snapshot) {
-        self.bench().saved.replace(Some(saved));
+        self.bench().saved.replace(Some(Rc::new(saved)));
     }
     pub(in crate::ui) fn has_workspace(&self) -> bool {
         self.bench()
             .saved
             .borrow()
             .as_ref()
-            .is_some_and(Snapshot::has_cards)
+            .is_some_and(|s| s.has_cards())
     }
     pub(in crate::ui) fn workspace_busy(&self) -> bool {
         self.bench().operation.borrow().is_some()
@@ -107,17 +130,8 @@ impl Desktop {
         link.is_some_and(|link| self.ui(id).is_some_and(|ui| Rc::ptr_eq(&ui.binding, &link)))
     }
     fn retire_card(&self, id: Id) {
-        self.bench().links.borrow_mut().remove(&id);
-        if let Some(active) = self.bench().active.borrow_mut().as_mut() {
-            active.plan.closed(id);
-        }
-        let snapshot = {
-            let mut saved = self.bench().saved.borrow_mut();
-            let Some(s) = saved.as_mut() else { return };
-            if !s.retire(id) {
-                return;
-            }
-            s.id.clone()
+        let Some(snapshot) = self.bench().retire(id) else {
+            return;
         };
         let path = self.workspace_path();
         self.worker(
@@ -288,18 +302,12 @@ impl Desktop {
             .saved
             .borrow()
             .clone()
-            .filter(Snapshot::has_cards)
+            .filter(|s| s.has_cards())
         else {
             self.alert_active("没有可继续的已保存工作台");
             return;
         };
-        let known = self
-            .bench()
-            .links
-            .borrow()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
+        let known = self.bench().links.borrow().clone();
         let vacant = if known.is_empty() {
             self.vacant_home()
         } else {
@@ -323,19 +331,12 @@ impl Desktop {
                 let out = send(conn, action, &run).await?;
                 if d.queue.borrow().busy()
                     || vacant.as_ref().is_some_and(|home| !d.unchanged_home(home))
+                    || !d.bench().matches_restore(&saved, &known)
                 {
                     return Err(Error::Changed);
                 }
-                if d.bench()
-                    .saved
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|current| current.id != saved.id)
-                {
-                    return Err(Error::Changed);
-                }
-                let mut plan = Restore::new(saved.clone(), session.clone());
-                for card in known {
+                let mut plan = Restore::new((*saved).clone(), session.clone());
+                for card in known.into_keys() {
                     if !d.live_link(card) {
                         return Err(Error::Changed);
                     }
@@ -564,5 +565,55 @@ impl Desktop {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sky_harbor::navigation::Browser;
+
+    fn pair() -> (Workbench, Id, Id) {
+        let mut browser = Browser::default();
+        let first = browser.new_window(Place::Home).window;
+        let second = browser.new_window(Place::Trash).window;
+        let work = Workbench::default();
+        work.saved
+            .replace(Some(Rc::new(Snapshot::capture(browser).unwrap())));
+        work.links.borrow_mut().insert(first, Weak::new());
+        (work, first, second)
+    }
+
+    #[test]
+    fn closing_an_unloaded_card_invalidates_the_inflight_restore() {
+        let (work, first, second) = pair();
+        let saved = work.saved.borrow().clone().unwrap();
+        let known = work.links.borrow().clone();
+        assert!(work.matches_restore(&saved, &known));
+        assert_eq!(work.retire(second), Some(saved.id.clone()));
+        assert!(work.links.borrow().keys().copied().eq([first]));
+        assert!(!work.matches_restore(&saved, &known));
+        assert_eq!(work.retire(second), None);
+        let next = work.saved.borrow().clone().unwrap();
+        assert_eq!(next.id, saved.id);
+        assert!(work.matches_restore(&next, &known));
+        let Action::Restore { cards, .. } = next.restore_action(&Inventory::default()) else {
+            panic!()
+        };
+        assert!(cards.iter().map(|c| c.card).eq([first]));
+    }
+
+    #[test]
+    fn a_newly_loaded_card_prevents_installing_an_older_plan() {
+        let (work, first, second) = pair();
+        let saved = work.saved.borrow().clone().unwrap();
+        let known = work.links.borrow().clone();
+        work.links.borrow_mut().insert(second, Weak::new());
+        assert!(!work.matches_restore(&saved, &known));
+        let retry = work.links.borrow().clone();
+        assert!(work.matches_restore(&saved, &retry));
+        work.links.borrow_mut().remove(&first);
+        assert!(!work.matches_restore(&saved, &retry));
+        assert!(!work.matches_restore(&saved, &known));
     }
 }
