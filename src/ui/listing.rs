@@ -15,7 +15,7 @@ use sky_harbor::{
         Control, DirectoryId, Failure,
         trash::{Entry, Trash},
     },
-    navigation::{Place, Selection, Tab, Target, View},
+    navigation::{Place, Selected, Selection, Tab, Target, View},
 };
 use std::{
     cell::Cell,
@@ -111,12 +111,12 @@ fn read(
                     break;
                 }
                 match Item::read(entry.payload.clone(), &look) {
-                    Ok(mut item) => {
+                    Ok(mut item) if item.id() == entry.payload_id() => {
                         item.name =
                             scan::display_name(entry.original.file_name().unwrap_or_default());
                         batch.push(FileRow::new(item, Some(entry)))
                     }
-                    Err(_) => failures += 1,
+                    _ => failures += 1,
                 }
                 if batch.len() >= 128 && !send(std::mem::take(&mut batch)) {
                     break;
@@ -140,13 +140,17 @@ pub(super) fn selected(model: &gtk::MultiSelection) -> Vec<FileRow> {
         .filter_map(|i| item_at(model, bits.nth(i)))
         .collect()
 }
-fn selected_stamps(model: &gtk::MultiSelection) -> Selection {
+fn selected_entries(model: &gtk::MultiSelection) -> Selection {
     let bits = model.selection();
     (0..bits.size() as u32)
         .filter_map(|i| {
             let obj = model.item(bits.nth(i))?.downcast::<BoxedAnyObject>().ok()?;
             let row = obj.borrow::<FileRow>();
-            Some((row.item.path.clone(), row.item.stamp))
+            let observed = match &row.trash {
+                Some(entry) => Selected::Recycled(Box::new(entry.clone())),
+                None => Selected::File(row.item.id()),
+            };
+            Some((row.item.path.clone(), observed))
         })
         .collect()
 }
@@ -524,7 +528,7 @@ impl Desktop {
                     .set(p.selection_revision.get().wrapping_add(1));
                 changed.set(true);
                 stats(&p, model, misses.get());
-                let selected = selected_stamps(model);
+                let selected = selected_entries(model);
                 if let Some(tab) = d.browser.borrow_mut().tab_mut(target) {
                     tab.selected = selected;
                 }
@@ -618,12 +622,14 @@ impl Desktop {
                                     selection.item(i).and_downcast::<BoxedAnyObject>()
                                 {
                                     let item = obj.borrow::<FileRow>();
-                                    if wanted.get(&item.item.path) == Some(&item.item.stamp) {
+                                    if let Some(observed) = wanted.get(&item.item.path)
+                                        && observed.matches(item.item.id(), item.trash.as_ref())
+                                    {
                                         if first.is_none() {
                                             first = Some(i)
                                         }
                                         selection.select_item(i, false);
-                                        actual.insert(item.item.path.clone(), item.item.stamp);
+                                        actual.insert(item.item.path.clone(), observed.clone());
                                     }
                                 }
                             }

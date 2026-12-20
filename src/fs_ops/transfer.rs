@@ -30,6 +30,8 @@ pub struct Receipt {
     /// Identity observed at publication, before another writer can replace
     /// the result and a later UI refresh reads the same name.
     pub published: Stamp,
+    /// Parent pinned by the operation, never re-read from the result path.
+    pub published_in: DirectoryId,
     pub bytes: u64,
     pub source_removed: bool,
     /// Previous target retained after an explicitly approved replacement.
@@ -59,7 +61,7 @@ impl Receipt {
 }
 #[derive(Debug, Clone)]
 pub enum Outcome {
-    Done(Receipt),
+    Done(Box<Receipt>),
     Skipped,
 }
 
@@ -210,15 +212,16 @@ impl Transfer {
                     to.verify()
                         .and_then(|_| from.verify())
                         .map_err(|e| partial(&public, None, e))?;
-                    return Ok(Outcome::Done(Receipt {
+                    return Ok(Outcome::Done(Box::new(Receipt {
                         path: public,
                         published,
+                        published_in: to.id(),
                         bytes: 0,
                         source_removed: true,
                         backup: None,
                         digest: None,
                         generations: None,
-                    }));
+                    })));
                 }
                 Err(Failure::Io(e)) if e.kind() == io::ErrorKind::CrossesDevices => {}
                 Err(Failure::Conflict(_)) if self.collision == Collision::Skip => {
@@ -280,15 +283,16 @@ impl Transfer {
                 .check_published(&path, control)
                 .map_err(|err| interrupted_copy(&public, backup.clone(), err))?
         };
-        Ok(Outcome::Done(Receipt {
+        Ok(Outcome::Done(Box::new(Receipt {
             path: public,
             published,
+            published_in: to.id(),
             bytes: manifest.bytes,
             source_removed: move_item,
             backup,
             digest: manifest.root_digest(),
             generations: Some(Arc::new(manifest.into_generations())),
-        }))
+        })))
     }
 }
 

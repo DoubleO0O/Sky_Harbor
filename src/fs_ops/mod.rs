@@ -6,7 +6,7 @@ mod attributes;
 mod manifest;
 mod pin;
 pub use manifest::sha256;
-pub use pin::DirectoryId;
+pub use pin::{DirectoryId, EntryId};
 mod batch;
 mod transfer;
 pub mod trash;

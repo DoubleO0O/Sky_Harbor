@@ -2,8 +2,8 @@ mod address;
 use super::{Desktop, Id, widgets::*};
 use gtk::{gdk, gio, glib, prelude::*};
 use sky_harbor::{
-    fs_ops::{Control, DirectoryId, Stamp},
-    navigation::{Place, Target},
+    fs_ops::{Control, DirectoryId, EntryId},
+    navigation::{Place, Selected, Target},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -610,8 +610,8 @@ impl Desktop {
                         .file_name()
                         .ok_or_else(|| std::io::Error::other("无效路径"))?;
                     let selected = parent.join(leaf);
-                    let stamp = Stamp::read(&selected)?;
-                    Ok((parent, Some((selected, stamp))))
+                    let id = EntryId::read(&selected)?;
+                    Ok((parent, Some((selected, Selected::File(id)))))
                 }
             },
             move |d, result: std::io::Result<_>| {

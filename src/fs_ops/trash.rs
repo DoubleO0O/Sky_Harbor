@@ -22,7 +22,7 @@ pub struct Trash {
     root: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub original: PathBuf,
     pub payload: PathBuf,
@@ -35,6 +35,15 @@ pub struct Entry {
     // The FreeDesktop record contains a path, not a persistent directory ID.
     // Keep an unavailable entry visible without authorizing a future namesake.
     original_directory: Option<DirectoryId>,
+}
+
+impl Entry {
+    pub fn payload_id(&self) -> super::EntryId {
+        super::EntryId {
+            parent: self.files_directory,
+            stamp: self.payload_stamp,
+        }
+    }
 }
 
 fn private_dir(path: &Path) -> Result<(), Failure> {

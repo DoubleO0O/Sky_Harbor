@@ -2,7 +2,7 @@
 use super::{Catalog, Label, Lookup};
 use crate::{
     devices::Inventory,
-    fs_ops::{Control, DirectoryId, Failure, Stamp},
+    fs_ops::{Control, DirectoryId, EntryId, Failure, Stamp},
     navigation::Place,
 };
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
@@ -38,6 +38,13 @@ pub struct Item {
 pub use crate::path_text::display_name;
 
 impl Item {
+    pub fn id(&self) -> EntryId {
+        EntryId {
+            parent: self.parent,
+            stamp: self.stamp,
+        }
+    }
+
     pub fn read(path: PathBuf, labels: &Lookup<'_>) -> io::Result<Self> {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;

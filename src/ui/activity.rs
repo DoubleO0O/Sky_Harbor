@@ -3,7 +3,7 @@ use gtk::{gio, glib, prelude::*};
 use sky_harbor::{
     fs_ops::{Control, Failure, Outcome, Stamp},
     jobs::{self, Conflict, Decision, Job, Progress, Report},
-    navigation::{Place, Selection, Target},
+    navigation::{Place, Selected, Selection, Target},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -469,7 +469,13 @@ impl Desktop {
                     if r.source_removed {
                         changes.insert(record.source, r.path.clone());
                     }
-                    highlight.insert(r.path, r.published);
+                    highlight.insert(
+                        r.path,
+                        Selected::File(sky_harbor::fs_ops::EntryId {
+                            stamp: r.published,
+                            parent: r.published_in,
+                        }),
+                    );
                 }
             } else if let Err(Failure::Published { destination, .. }) = record.result {
                 affected.extend(destination.parent().map(PathBuf::from));

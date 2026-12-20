@@ -67,16 +67,17 @@ impl Job {
         progress: impl FnMut(u64),
     ) -> Result<Outcome, Failure> {
         cancel.check()?;
-        let simple = |path, published, source_removed| {
-            Ok(Outcome::Done(Receipt {
+        let simple = |path, published, published_in, source_removed| {
+            Ok(Outcome::Done(Box::new(Receipt {
                 path,
                 published,
+                published_in,
                 bytes: 0,
                 source_removed,
                 backup: None,
                 digest: None,
                 generations: None,
-            }))
+            })))
         };
         match self {
             Self::Create {
@@ -86,7 +87,7 @@ impl Job {
                 directory,
             } => {
                 let (path, stamp) = fs_ops::create_observed(folder, *id, name, *directory)?;
-                simple(path, stamp, false)
+                simple(path, stamp, *id, false)
             }
             Self::Transfer { task, .. } => task.clone().with(policy).run_observed(cancel, progress),
             Self::Trash {
@@ -95,7 +96,8 @@ impl Job {
                 stamp,
             } => {
                 let entry = trash.put_from(source, *stamp, *parent)?;
-                simple(entry.payload, entry.payload_stamp, true)
+                let payload = entry.payload_id();
+                simple(entry.payload, payload.stamp, payload.parent, true)
             }
             Self::Restore(entry) => trash.restore(entry, policy, cancel),
         }

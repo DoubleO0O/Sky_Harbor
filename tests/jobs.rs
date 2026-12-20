@@ -54,6 +54,10 @@ fn outcomes_pin_each_published_item_instead_of_resolving_its_name_on_refresh() {
             panic!("{record:?}")
         };
         assert_eq!(Stamp::read(&item.path).unwrap(), item.published);
+        assert_eq!(
+            DirectoryId::read(item.path.parent().unwrap()).unwrap(),
+            item.published_in
+        );
         if record.trashed {
             continue;
         }

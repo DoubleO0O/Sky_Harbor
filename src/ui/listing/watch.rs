@@ -322,7 +322,7 @@ impl Live {
             p.content(&self.area);
         }
         if let Some(tab) = d.browser.borrow_mut().tab_mut(self.target) {
-            tab.selected = super::selected_stamps(&selection);
+            tab.selected = super::selected_entries(&selection);
         }
         stats(p, &selection, self.skipped);
         if selection.selection().is_empty()

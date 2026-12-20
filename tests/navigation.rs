@@ -1,4 +1,4 @@
-use sky_harbor::fs_ops::Stamp;
+use sky_harbor::fs_ops::{EntryId, Stamp, trash::Trash};
 use sky_harbor::navigation::*;
 use sky_harbor::storage;
 use std::{
@@ -9,9 +9,9 @@ use std::{
 };
 use tempfile::tempdir;
 
-fn sample_stamp() -> Stamp {
+fn sample_selection() -> Selected {
     let d = tempdir().unwrap();
-    Stamp::read(d.path()).unwrap()
+    Selected::File(EntryId::read(d.path()).unwrap())
 }
 
 #[test]
@@ -21,7 +21,7 @@ fn locate_binds_each_selected_file_to_the_generation_seen_by_the_worker() {
     let stable = dir.path().join("stable");
     fs::write(&file, b"before").unwrap();
     fs::write(&stable, b"keep").unwrap();
-    let initial = Stamp::read(&file).unwrap();
+    let initial = EntryId::read(&file).unwrap();
     let mtime = fs::metadata(&file).unwrap().modified().unwrap();
     let mut browser = Browser::default();
     let inspect = || {
@@ -37,20 +37,91 @@ fn locate_binds_each_selected_file_to_the_generation_seen_by_the_worker() {
     fs::write(&file, b"change").unwrap();
     fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
     assert_eq!(browser.resolve(target.window), Some(other));
-    let replacement = Stamp::read(&file).unwrap();
-    assert_eq!(initial.length, replacement.length);
-    assert_ne!(initial.inode, replacement.inode);
+    let replacement = EntryId::read(&file).unwrap();
+    assert_eq!(initial.stamp.length, replacement.stamp.length);
+    assert_ne!(initial.stamp.inode, replacement.stamp.inode);
     let selection = &browser.tab_mut(target).unwrap().selected;
-    assert_eq!(selection.get(&file), Some(&initial));
-    assert_ne!(selection.get(&file), Some(&replacement));
-    assert_eq!(selection.get(&stable), Some(&Stamp::read(&stable).unwrap()));
+    assert_eq!(selection.get(&file), Some(&Selected::File(initial)));
+    assert_ne!(selection.get(&file), Some(&Selected::File(replacement)));
+    assert_eq!(
+        selection.get(&stable),
+        Some(&Selected::File(EntryId::read(&stable).unwrap()))
+    );
     // A new, explicit request may select the replacement in the same tab.
     let (folder, observed) = inspect();
     assert_eq!(browser.locate(Place::folder(folder), observed), target);
     assert_eq!(
         browser.tab_mut(target).unwrap().selected.get(&file),
-        Some(&replacement)
+        Some(&Selected::File(replacement))
     );
+}
+
+#[test]
+fn only_the_entry_in_the_replaced_parent_loses_selection() {
+    let root = tempdir().unwrap();
+    let a = root.path().join("selected");
+    let b = root.path().join("substitute");
+    let previous = root.path().join("previous");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let item = a.join("item");
+    let stable = root.path().join("stable");
+    fs::write(&item, "shared contents").unwrap();
+    fs::write(&stable, "other contents").unwrap();
+    fs::hard_link(&item, b.join("item")).unwrap();
+    let mut observed = Locations::inspect([item.clone(), stable.clone()], false);
+    let selected: Selection = observed
+        .groups
+        .drain(..)
+        .flat_map(|(_, files)| files)
+        .collect();
+    fs::rename(&a, &previous).unwrap();
+    fs::rename(&b, &a).unwrap();
+    let now = EntryId::read(&item).unwrap();
+    let old = selected[&item].entry();
+    assert_eq!(old.stamp, now.stamp);
+    assert_ne!(old.parent, now.parent);
+    assert!(!selected[&item].matches(now, None));
+    assert!(selected[&stable].matches(EntryId::read(&stable).unwrap(), None));
+    assert!(old.verify(&item).is_err());
+    assert!(old.metadata(&item).is_err());
+    assert_eq!(now.metadata(&item).unwrap().len(), now.stamp.length);
+}
+
+#[test]
+fn a_recycled_selection_includes_the_record_and_restore_directory() {
+    let root = tempdir().unwrap();
+    let folder = root.path().join("folder");
+    let previous = root.path().join("previous");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("file");
+    fs::write(&file, "test").unwrap();
+    let trash = Trash::in_data_dir(&root.path().join("data"));
+    let entry = trash.put(&file, Stamp::read(&file).unwrap()).unwrap();
+    let id = entry.payload_id();
+    let chosen = Selected::Recycled(Box::new(entry));
+    let reread = || trash.entries().unwrap().pop().unwrap();
+    assert!(chosen.matches(id, Some(&reread())));
+    assert!(!chosen.matches(id, None));
+    fs::rename(&folder, &previous).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let moved = reread();
+    assert_eq!(moved.payload_id(), id);
+    assert!(!chosen.matches(id, Some(&moved)));
+    fs::remove_dir(&folder).unwrap();
+    fs::rename(previous, folder).unwrap();
+    let record = fs::read_dir(trash.root().join("info"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let copy = root.path().join("record");
+    fs::copy(&record, &copy).unwrap();
+    fs::rename(copy, record).unwrap();
+    let rewritten = reread();
+    assert_eq!(rewritten.payload_id(), id);
+    assert!(!chosen.matches(id, Some(&rewritten)));
 }
 
 #[test]
@@ -122,7 +193,7 @@ fn history_clears_stale_selection_and_branches_after_back() {
     let t = b.new_window(Place::Home);
     let tab = b.tab_mut(t).unwrap();
     tab.visit(Place::folder("/a"));
-    tab.selected.insert("/a/b".into(), sample_stamp());
+    tab.selected.insert("/a/b".into(), sample_selection());
     tab.query = "xxx".into();
     tab.visit(Place::folder("/b"));
     assert!(tab.selected.is_empty());
@@ -208,9 +279,9 @@ fn published_moves_update_selection_history_and_closed_tabs_without_rebinding_an
     let w = target.window;
     let item = b.tab_mut(target).unwrap();
     item.visit(Place::folder("/old/source/photos"));
-    let seen = sample_stamp();
+    let seen = sample_selection();
     item.selected
-        .insert(PathBuf::from("/old/source/photos/pic"), seen);
+        .insert(PathBuf::from("/old/source/photos/pic"), seen.clone());
     let closed = b.new_tab(w, Place::folder("/old/source/docs")).unwrap();
     b.window_mut(w).unwrap().pane_mut().close(closed.tab);
     let offline = Place::Directory {
@@ -323,7 +394,7 @@ fn login_snapshot_copies_only_persisted_fields_and_keeps_volume_identity() {
     let tab = b.tab_mut(first).unwrap();
     tab.visit(Place::folder("/project"));
     tab.selected
-        .insert("/project/large-selection".into(), sample_stamp());
+        .insert("/project/large-selection".into(), sample_selection());
     tab.query = "private".to_string();
     tab.show_hidden = true;
     tab.view = View::Icons;

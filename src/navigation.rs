@@ -1,6 +1,9 @@
 //! Browser operations are independent of GTK. One frontmost window is the
 //! preferred recipient, but an existing directory in either pane wins.
-use crate::{fs_ops::Stamp, storage};
+use crate::{
+    fs_ops::{EntryId, trash::Entry},
+    storage,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,7 +15,34 @@ pub type WindowId = u64;
 pub type TabId = u64;
 /// A transient selection belongs to the objects that were actually observed.
 /// The same pathname may refer to a different object when the tab is redrawn.
-pub type Selection = BTreeMap<PathBuf, Stamp>;
+pub type Selection = BTreeMap<PathBuf, Selected>;
+
+/// A recycle-bin action also depends on the original directory and the
+/// metadata record. Keep that extra state only for selected trash rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selected {
+    File(EntryId),
+    Recycled(Box<Entry>),
+}
+
+impl Selected {
+    pub fn entry(&self) -> EntryId {
+        match self {
+            Self::File(id) => *id,
+            Self::Recycled(item) => item.payload_id(),
+        }
+    }
+
+    pub fn matches(&self, id: EntryId, trash: Option<&Entry>) -> bool {
+        match (self, trash) {
+            (Self::File(expected), None) => *expected == id,
+            (Self::Recycled(expected), Some(current)) => {
+                current.payload_id() == id && expected.as_ref() == current
+            }
+            _ => false,
+        }
+    }
+}
 const HISTORY: usize = 80;
 const CLOSED: usize = 20;
 
@@ -338,16 +368,15 @@ impl Locations {
                 missing.push(p);
                 continue;
             }
-            let Ok(stamp) = Stamp::read(&p) else {
-                missing.push(p);
-                continue;
-            };
             if show_folders && p.is_dir() {
                 dirs.entry(p).or_default();
-            } else if !show_folders && let Some(parent) = p.parent() {
+            } else if !show_folders
+                && let Some(parent) = p.parent()
+                && let Ok(id) = EntryId::read(&p)
+            {
                 dirs.entry(parent.to_path_buf())
                     .or_default()
-                    .insert(p, stamp);
+                    .insert(p, Selected::File(id));
             } else {
                 missing.push(p)
             }
@@ -437,7 +466,7 @@ impl Browser {
                     if tab.place.path().is_none_or(|p| folder(p) == tab.place) {
                         tab.selected = std::mem::take(&mut tab.selected)
                             .into_iter()
-                            .map(|(p, stamp)| (mapped(&p).unwrap_or(p), stamp))
+                            .map(|(p, selection)| (mapped(&p).unwrap_or(p), selection))
                             .collect();
                     }
                     rebase(&mut tab.place);

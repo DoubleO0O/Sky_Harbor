@@ -71,12 +71,70 @@ pub(super) fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+/// A transient observation of one directory entry. A hard link in another
+/// directory can have exactly the same Stamp, even for a relative symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryId {
+    pub parent: DirectoryId,
+    pub stamp: Stamp,
+}
+
+impl EntryId {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let dir = Parent::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?, None)
+            .map_err(io::Error::other)?;
+        let pinned = dir.entry(path).map_err(io::Error::other)?;
+        let stamp = Stamp::read(&pinned)?;
+        dir.verify().map_err(io::Error::other)?;
+        Ok(Self {
+            parent: dir.id,
+            stamp,
+        })
+    }
+
+    pub(crate) fn inspect<T>(
+        self,
+        path: &Path,
+        observe: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let dir = Parent::open(
+            path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+            Some(self.parent),
+        )
+        .map_err(io::Error::other)?;
+        let pinned = dir.entry(path).map_err(io::Error::other)?;
+        self.stamp.verify(&pinned).map_err(io::Error::other)?;
+        let observed = observe(&pinned)?;
+        self.stamp.verify(&pinned).map_err(io::Error::other)?;
+        dir.verify().map_err(io::Error::other)?;
+        Ok(observed)
+    }
+
+    pub fn verify(self, path: &Path) -> io::Result<()> {
+        self.inspect(path, |_| Ok(()))
+    }
+
+    pub fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
+        self.inspect(path, |p| {
+            let metadata = fs::symlink_metadata(p)?;
+            if Stamp::from_metadata(&metadata) != self.stamp {
+                return Err(io::Error::other(Failure::Changed));
+            }
+            Ok(metadata)
+        })
+    }
+}
+
 pub(super) struct Parent {
     file: File,
     path: PathBuf,
     id: DirectoryId,
 }
 impl Parent {
+    pub fn id(&self) -> DirectoryId {
+        self.id
+    }
+
     pub fn anchored_path(&self) -> PathBuf {
         descriptor(&self.file)
     }
