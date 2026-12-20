@@ -84,20 +84,136 @@ fn reply(session: &Id, request: &Id, status: Status) -> Frame {
     }
 }
 
+const EXAMPLES: &str = include_str!("fixtures/mirror-v1.json");
+
 #[test]
-fn protocol_fixture_covers_all_actions_and_has_no_open_ended_input() {
-    let frames: Vec<Frame> = serde_json::from_str(include_str!("fixtures/mirror-v1.json")).unwrap();
-    let mut count = 0;
-    for f in frames {
-        if let Frame::Request { action, .. } = &f {
-            action.validate().unwrap();
-            count += 1
-        }
-        let encoded = serde_json::to_string(&f).unwrap();
-        assert!(!encoded.contains('/'));
-        serde_json::from_str::<Frame>(&encoded).unwrap();
+fn protocol_fixture_pins_the_handshake_and_all_advertised_actions() {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    let frames: Vec<Frame> = serde_json::from_str(EXAMPLES).unwrap();
+    let wire: serde_json::Value = serde_json::from_str(EXAMPLES).unwrap();
+    assert_eq!(serde_json::to_value(&frames).unwrap(), wire);
+    assert!(!serde_json::to_string(&frames).unwrap().contains('/'));
+    let hello = &wire[0];
+    let welcome = &wire[1];
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(welcome["type"], "welcome");
+    for frame in [hello, welcome] {
+        assert_eq!(frame["major"], MAJOR);
+        assert_eq!(frame["minor"], MINOR);
     }
-    assert_eq!(count, 10);
+    assert_eq!(hello["nonce"], welcome["nonce"]);
+    let session = &welcome["session"];
+    let mut ids = HashSet::from([&hello["nonce"], &hello["client"], session]);
+    assert_eq!(ids.len(), 3);
+
+    let mut required = BTreeMap::from([
+        ("locate", Capability::Locate),
+        ("place", Capability::Place),
+        ("preview", Capability::Preview),
+        ("cycle", Capability::Cycle),
+        ("save", Capability::Workspace),
+        ("restore", Capability::Workspace),
+        ("pending", Capability::Workspace),
+        ("attach", Capability::Workspace),
+        ("availability", Capability::Workspace),
+        ("close", Capability::Cleanup),
+    ]);
+    let advertised: BTreeSet<Capability> =
+        serde_json::from_value(welcome["capabilities"].clone()).unwrap();
+    assert_eq!(advertised, required.values().copied().collect());
+    let mut snapshots = HashSet::new();
+    for (i, frame) in frames.iter().enumerate().skip(2) {
+        let sample = &wire[i];
+        assert_eq!(&sample["session"], session);
+        if let Frame::Request {
+            action,
+            deadline_ms,
+            ..
+        } = frame
+        {
+            assert!(ids.insert(&sample["request"]));
+            assert!(*deadline_ms > 0);
+            action.validate().unwrap();
+            let op = sample["action"]["op"].as_str().unwrap();
+            assert_eq!(required.remove(op), Some(action.capability()), "{op}");
+            if action.capability() == Capability::Workspace {
+                snapshots.insert(&sample["action"]["snapshot"]);
+            }
+        }
+    }
+    assert!(required.is_empty(), "missing examples: {required:?}");
+    assert_eq!(snapshots.len(), 1);
+    assert!(ids.is_disjoint(&snapshots));
+}
+
+#[test]
+fn sample_replies_and_cancellation_address_the_right_request() {
+    use std::collections::HashMap;
+
+    let frames: Vec<Frame> = serde_json::from_str(EXAMPLES).unwrap();
+    let mut requests = HashMap::new();
+    let mut located = Vec::new();
+    let mut restored = 0;
+    let mut cancelled = 0;
+    for frame in &frames {
+        match frame {
+            Frame::Request {
+                session,
+                request,
+                action,
+                ..
+            } => {
+                assert!(requests.insert((session, request), action).is_none());
+            }
+            Frame::Reply {
+                session,
+                request,
+                status,
+                cards,
+            } => match requests[&(session, request)] {
+                Action::Locate {
+                    focus: Focus::Preserve,
+                    ..
+                } => {
+                    assert!(cards.is_empty());
+                    located.push(*status);
+                }
+                Action::Restore { cards: saved, .. } => {
+                    assert_eq!(*status, Status::Partial);
+                    assert_eq!(cards.len(), saved.len());
+                    for (result, input) in cards.iter().zip(saved) {
+                        assert_eq!(result.card, input.card);
+                        let expected = if input.online {
+                            State::Visible
+                        } else {
+                            State::Offline
+                        };
+                        assert_eq!(result.state, expected);
+                    }
+                    restored += 1;
+                }
+                _ => panic!("mismatched reply example"),
+            },
+            Frame::Cancel { session, request } => {
+                assert!(matches!(
+                    requests[&(session, request)],
+                    Action::Cycle {
+                        direction: Direction::Next,
+                        ..
+                    }
+                ));
+                cancelled += 1;
+            }
+            Frame::Hello { .. } | Frame::Welcome { .. } => assert!(requests.is_empty()),
+        }
+    }
+    assert_eq!(located, [Status::Accepted, Status::Completed]);
+    assert_eq!((restored, cancelled), (1, 1));
+}
+
+#[test]
+fn rejects_open_ended_input_and_invalid_targets() {
     assert!(
         serde_json::from_str::<Action>(
             r#"{"op":"cycle","window":"w","direction":"next","command":"do something"}"#

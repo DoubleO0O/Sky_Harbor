@@ -13,12 +13,12 @@
     "nonce": "11111111111111111111111111111111",
     "session": "33333333333333333333333333333333",
     "capabilities": [
+      "cleanup",
+      "cycle",
       "locate",
       "place",
-      "cycle",
-      "workspace",
       "preview",
-      "cleanup"
+      "workspace"
     ]
   },
   {
@@ -77,7 +77,7 @@
     "deadline_ms": 150000,
     "action": {
       "op": "save",
-      "snapshot": "88888888888888888888888888888888",
+      "snapshot": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "cards": [
         {
           "card": 1,
@@ -97,7 +97,7 @@
     "deadline_ms": 150000,
     "action": {
       "op": "restore",
-      "snapshot": "88888888888888888888888888888888",
+      "snapshot": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "cards": [
         {
           "card": 1,
@@ -117,7 +117,7 @@
     "deadline_ms": 150000,
     "action": {
       "op": "pending",
-      "snapshot": "88888888888888888888888888888888"
+      "snapshot": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     }
   },
   {
@@ -127,7 +127,7 @@
     "deadline_ms": 150000,
     "action": {
       "op": "attach",
-      "snapshot": "88888888888888888888888888888888",
+      "snapshot": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "card": 1,
       "window": "harbor-3"
     }
@@ -139,7 +139,7 @@
     "deadline_ms": 150000,
     "action": {
       "op": "availability",
-      "snapshot": "88888888888888888888888888888888",
+      "snapshot": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "card": 3,
       "online": true
     }
