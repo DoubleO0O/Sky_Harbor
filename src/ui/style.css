@@ -1,0 +1,183 @@
+/* Sky Harbor — local GTK application styles. */
+@define-color harbor_bg #ffffff;
+@define-color harbor_ink #202d40;
+@define-color harbor_muted #627186;
+@define-color harbor_edge #dfe5ee;
+@define-color harbor_rail #f2f5fa;
+@define-color harbor_hover #e8eef7;
+@define-color harbor_select #dbeafe;
+@define-color harbor_accent #155dc8;
+@define-color harbor_teal #0d8276;
+
+window.harbor, .harbor .pane, .harbor gridview {
+  color: @harbor_ink;
+  background-color: @harbor_bg;
+}
+.harbor { font-family: "Noto Sans", "Noto Sans CJK SC", sans-serif; font-size: 14px; }
+.harbor button.flat, .harbor .tool > button {
+  background-image: none;
+  background-color: transparent;
+  border: 0;
+  box-shadow: none;
+  color: inherit;
+  padding: 5px 9px;
+  border-radius: 7px;
+  min-height: 22px;
+  min-width: 18px;
+}
+.harbor button.flat:hover, .harbor .tool > button:hover { background-color: @harbor_hover; }
+.harbor button.flat:active, .harbor .tool > button:active { background-color: @harbor_select; }
+.harbor button.flat:disabled { color: alpha(@harbor_ink,0.31); }
+.harbor .tool, .harbor .tool > button { padding: 5px 6px; }
+.harbor .tool > button { margin: -5px -6px; }
+.harbor button:focus-visible, .harbor gridview > child:focus-visible {
+  outline: 2px solid @harbor_accent;
+  outline-offset: -2px;
+}
+.harbor .title-strip {
+  background: @harbor_bg;
+  color: @harbor_ink;
+  border-bottom: 1px solid @harbor_edge;
+  min-height: 44px;
+  padding: 2px 9px 2px 0;
+}
+.harbor .brand { padding: 0 12px 0 15px; min-width: 176px; margin-right: 6px; }
+.harbor .brand.slim { padding: 0 1px 0 8px; min-width: 0; margin-right: 0; }
+.harbor .brand-name { font-size: 16px; font-weight: 750; margin-right: 5px; }
+.harbor .sidebar-host { background: @harbor_rail; border-right: 1px solid @harbor_edge; }
+.harbor .sidebar { padding: 15px 10px 16px; }
+.harbor button.flat.side-button {
+  padding: 7px 12px;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: 8px;
+}
+.harbor button.side-button image { color: @harbor_muted; margin-right: 5px; }
+.harbor button.flat.chosen, .harbor button.flat.chosen:hover { color: @harbor_accent; background: @harbor_select; font-weight: 650; }
+.harbor button.chosen image { color: @harbor_accent; }
+.harbor .sidebar .section, .harbor button.fold { color: @harbor_muted; font-size: 12px; font-weight: 650; }
+.harbor .sidebar .section { margin: 16px 11px 5px; }
+.harbor button.fold { margin: 10px 0 0; padding: 2px 8px; }
+.harbor .tag-dot { font-size: 13px; min-width: 16px; margin-right: 2px; }
+.harbor .muted, .harbor .unmounted { color: @harbor_muted; }
+.harbor .pane { border-top: 2px solid transparent; }
+.harbor .pane-group { background-color: @harbor_edge; }
+.harbor .narrow .pathbar { padding: 10px 7px; }
+.harbor .narrow .location { margin: 0 1px; padding: 3px 6px; }
+.harbor .narrow .file-row { padding: 5px 7px; }
+.harbor .narrow .table-head { padding: 8px 17px 8px 49px; }
+.harbor .narrow .search { min-width: 0; margin: 8px; padding: 3px 6px; }
+.harbor .narrow .statusbar { padding: 7px 12px; }
+.harbor .focused-pane { border-top-color: @harbor_accent; }
+.harbor .tab-strip { padding: 5px 10px 0; background-color: @harbor_rail; }
+.harbor .tab { border-radius: 9px 9px 0 0; padding: 2px 4px 4px; color: @harbor_muted; }
+.harbor .tab.current { background: @harbor_bg; color: @harbor_ink; font-weight: 600; }
+.harbor .tab.current image { color: @harbor_accent; }
+.harbor .tab.offline button.flat, .harbor .tab.offline image { color: #9a550d; }
+.harbor button.flat.tab-close { padding: 2px 3px; min-height: 19px; min-width: 15px; }
+.harbor button.flat.tab-close image { -gtk-icon-size: 13px; }
+.harbor .pathbar { padding: 10px 16px; border-bottom: 1px solid @harbor_edge; }
+.harbor .location, .harbor .search {
+  background: @harbor_rail;
+  color: @harbor_ink;
+  border: 1px solid @harbor_edge;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 3px 11px;
+  min-height: 27px;
+  font-size: 14px;
+}
+.harbor .location { margin: 0 5px; }
+.harbor .location image { color: @harbor_muted; margin-right: 6px; }
+.harbor .location:focus-within, .harbor .search:focus-within {
+  background-color: @harbor_bg;
+  outline: 2px solid @harbor_accent;
+  outline-offset: -1px;
+}
+.harbor .search { margin: 8px 20px; }
+.harbor .statusbar { padding: 7px 19px; border-top: 1px solid @harbor_edge; font-size: 12px; min-height: 17px; }
+.harbor .notice { padding: 10px 18px; color: white; background: #203453; font-size: 13px; }
+.harbor .home { padding: 20px 30px 28px; }
+.harbor .compact .home { padding: 18px; }
+.harbor .narrow .home { padding: 14px 12px; }
+.harbor .narrow .drive-card button.flat { padding: 6px; }
+.harbor .headline { font-size: 24px; font-weight: 750; }
+.harbor .subhead { margin: 10px 0 1px; font-size: 16px; font-weight: 650; }
+.harbor flowboxchild { padding: 0; }
+.harbor .home button.folder-tile, .harbor .drive-card, .harbor button.add-location {
+  background: @harbor_bg;
+  border: 1px solid @harbor_edge;
+  border-radius: 12px;
+  box-shadow: 0 1px 2px alpha(@harbor_ink,0.035);
+}
+.harbor .home button.folder-tile { padding: 12px; }
+.harbor .home button.folder-tile:hover, .harbor .drive-card:hover, .harbor button.add-location:hover {
+  border-color: #9dbbec;
+  background-color: #f5f9ff;
+}
+.harbor .drive-card { padding: 6px 12px 6px 5px; }
+.harbor .drive-card button.flat:hover { background-color: transparent; }
+.harbor .drive-card button.flat { padding: 10px; }
+.harbor .tile-icon { border-radius: 9px; padding: 8px; }
+.harbor .blue { background: #e3efff; color: #2568c6; }
+.harbor .indigo { background: #eeeaff; color: #7352bd; }
+.harbor .teal { background: #dbf5ed; color: #127c69; }
+.harbor .amber { background: #fff2dc; color: #b5650b; }
+.harbor .rose { background: #ffe6ed; color: #c33a63; }
+.harbor .tile-name { font-size: 14px; font-weight: 600; }
+.harbor .online { color: @harbor_teal; font-size: 12px; font-weight: 550; }
+.harbor progressbar trough { background: @harbor_hover; border: 0; border-radius: 4px; min-height: 6px; }
+.harbor progressbar progress { border-radius: 4px; min-height: 6px; min-width: 3px; margin: 0; border: 0; background: #4080dc; }
+.harbor progressbar.external progress { background: #14a595; }
+.harbor button.add-location { border-style: dashed; color: @harbor_accent; padding: 12px 16px; }
+.harbor button.quiet-action { color: @harbor_accent; background: #ecf3fe; }
+.harbor .table-head { padding: 8px 28px 8px 54px; border-bottom: 1px solid @harbor_edge; }
+.harbor .small, .harbor .tags, .harbor .file-detail { color: @harbor_muted; font-size: 12px; }
+.harbor .directory { padding: 5px 10px; }
+.harbor .directory > child { border-radius: 7px; color: @harbor_ink; padding: 0; }
+/* Reserve the filled background for an actual selection. Pointer feedback
+   stays on the edge and icon without shifting the row or tinting its text. */
+.harbor .directory > child:hover {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px alpha(@harbor_accent, .45);
+}
+.harbor .directory > child:hover .file-row image, .harbor .directory > child:hover .file-tile image {
+  color: @harbor_accent;
+}
+.harbor .directory > child:selected {
+  background: @harbor_select;
+  color: @harbor_ink;
+  box-shadow: none;
+}
+.harbor .file-row { min-height: 30px; padding: 5px 18px 5px 12px; }
+.harbor .file-tile { min-width: 110px; min-height: 90px; padding: 15px 5px; }
+.harbor .file-row image, .harbor .file-tile image { color: #657997; }
+.harbor .file-row image.folder, .harbor .file-tile image.folder { color: #367bdc; }
+.harbor .file-name { font-size: 14px; }
+.harbor .empty, .form { padding: 22px; }
+.harbor .activity { padding: 5px 14px; background: #eff6ff; color: #214774; border-top: 1px solid #d3e4fb; }
+.harbor .file-menu > button { color: @harbor_accent; font-weight: 600; }
+.harbor .file-menu popover button { padding: 6px 12px; }
+.harbor .preview-bar { padding: 6px 10px 6px 16px; border-bottom: 1px solid @harbor_edge; }
+.harbor .preview-bar > image { color: @harbor_accent; }
+.harbor .preview-title { font-weight: 650; }
+.harbor .preview-content { background: @harbor_rail; }
+.harbor .preview-media { margin: 16px; }
+
+.harbor .modal-shade { background: rgba(15, 27, 46, .32); padding: 12px; }
+.harbor .panel-frame, .harbor .local-preview {
+  border-radius: 15px;
+  box-shadow: 0 6px 20px rgba(12, 28, 51, .22);
+  background-color: @harbor_bg;
+}
+.harbor .panel-paper { border-radius: 15px; color: @harbor_ink; background-color: @harbor_bg; }
+.harbor .question-body { min-width: 354px; }
+.harbor .panel-paper .subhead { margin-top: 0; }
+.harbor .question-actions { padding: 10px 18px 16px; }
+.harbor .question-actions button { padding: 6px 10px; border-radius: 7px; }
+.harbor .question-actions button.suggested-action {
+  color: white; border-color: @harbor_accent; background: @harbor_accent;
+}
+.harbor .question-actions button.suggested-action:hover { background: #104eac; }
+.harbor .local-preview { margin: 12px; }
+.harbor .local-preview .preview-bar { padding: 7px 11px 7px 16px; }
