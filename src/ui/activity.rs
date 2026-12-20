@@ -129,7 +129,7 @@ fn describe(title: &str, report: Report) -> Finished {
             }) => {
                 let _ = writeln!(
                     detail,
-                    "需要核对    {path}\n    已发布到 {}\n    {reason}",
+                    "需要核对    {path}\n    发布时的位置 {}\n    {reason}",
                     printable(destination)
                 );
                 if let Some(p) = recovery {

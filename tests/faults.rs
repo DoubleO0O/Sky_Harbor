@@ -95,6 +95,26 @@ fn killed_worker_leaves_identifiable_stage_and_never_publishes() {
 #[test]
 #[ignore = "requires per-thread fsync EIO injection in the dedicated Arch test guest"]
 fn failed_sync_batch_keeps_the_source_and_confirmed_destination() {
+    let group = std::env::var("HARBOR_TEST_SYNC_GROUP")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=3).contains(&group));
+    assert_writeback_failure(group * 32 * 1024);
+    println!(
+        "PASS fsync EIO group={group} staged={} retained=97+1 remnants=0",
+        group * 32 * 1024
+    );
+}
+
+#[test]
+#[ignore = "requires first fdatasync EIO injection in the dedicated Arch test guest"]
+fn first_data_writeback_failure_stops_before_the_second_file() {
+    assert_writeback_failure(1024);
+    println!("PASS fdatasync EIO staged=1024 retained=97+1 remnants=0");
+}
+
+fn assert_writeback_failure(expected: u64) {
     use sky_harbor::fs_ops::{Collision, Stamp};
 
     assert_eq!(
@@ -108,11 +128,6 @@ fn failed_sync_batch_keeps_the_source_and_confirmed_destination() {
         "HarborTestDisk"
     );
     assert!(!rustix::process::getuid().is_root());
-    let group = std::env::var("HARBOR_TEST_SYNC_GROUP")
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert!((1..=3).contains(&group));
     let dir = tempdir().unwrap();
     let source = dir.path().join("incoming");
     let target = dir.path().join("previous");
@@ -134,7 +149,7 @@ fn failed_sync_batch_keeps_the_source_and_confirmed_destination() {
         matches!(&result, Err(Failure::Io(e)) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())),
         "{result:?}"
     );
-    assert_eq!(staged, group * 32 * 1024);
+    assert_eq!(staged, expected);
     assert_eq!(Stamp::read(&source).unwrap(), before);
     assert_eq!(Stamp::read(&target).unwrap(), previous);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -144,7 +159,6 @@ fn failed_sync_batch_keeps_the_source_and_confirmed_destination() {
     for n in 0..97_u8 {
         assert_eq!(fs::read(source.join(n.to_string())).unwrap(), [n; 1024]);
     }
-    println!("PASS fsync EIO group={group} staged={staged} retained=97+1 remnants=0");
 }
 
 #[test]

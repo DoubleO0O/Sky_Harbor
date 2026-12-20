@@ -662,3 +662,309 @@ fn a_growing_staged_file_preserves_an_approved_destination_and_source() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
+
+#[test]
+fn a_changed_staging_directory_cannot_redirect_later_writes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("source");
+    let dst = root.join("copy");
+    let other = root.join("other");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::create_dir(&other).unwrap();
+    for name in ["one", "two"] {
+        fs::write(src.join("sub").join(name), name).unwrap();
+    }
+    let mut first = None;
+    let result =
+        Transfer::new(&src, &dst, Operation::Copy).run_observed(&Control::default(), |_| {
+            if first.is_some() {
+                return;
+            }
+            let inner = stage_in(root).join("payload/sub");
+            let entry = fs::read_dir(&inner).unwrap().next().unwrap().unwrap();
+            let name = entry.file_name();
+            fs::rename(entry.path(), other.join(&name)).unwrap();
+            fs::rename(&inner, root.join("moved")).unwrap();
+            symlink(&other, &inner).unwrap();
+            first = Some(name);
+        });
+    assert!(result.is_err());
+    assert!(!dst.exists());
+    let only = first.unwrap();
+    assert_eq!(
+        fs::read(other.join(&only)).unwrap(),
+        only.as_encoded_bytes()
+    );
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+    for name in ["one", "two"] {
+        assert_eq!(
+            fs::read(src.join("sub").join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn moving_a_stage_or_an_ancestor_stops_further_creation() {
+    for suffix in ["payload/sub/nested", "payload/sub", "payload", ""] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        let dst = root.join("copy");
+        let moved = root.join("moved");
+        let names = ["first", "second", "third"];
+        fs::create_dir_all(src.join("sub/nested")).unwrap();
+        for name in names {
+            fs::write(src.join("sub/nested").join(name), name).unwrap();
+        }
+        let mut first = None;
+        let result =
+            Transfer::new(&src, &dst, Operation::Copy).run_observed(&Control::default(), |_| {
+                if first.is_some() {
+                    return;
+                }
+                let stage = stage_in(root);
+                let original = if suffix.is_empty() {
+                    stage.clone()
+                } else {
+                    stage.join(suffix)
+                };
+                let nested = stage.join("payload/sub/nested");
+                let entry = fs::read_dir(&nested).unwrap().next().unwrap().unwrap();
+                let tail = nested.strip_prefix(&original).unwrap();
+                fs::rename(&original, &moved).unwrap();
+                fs::create_dir_all(&nested).unwrap();
+                fs::write(nested.join("other"), "untouched").unwrap();
+                first = Some((nested.clone(), moved.join(tail), entry.file_name()));
+            });
+        assert!(result.is_err(), "{suffix}");
+        assert!(!dst.exists());
+        let (substitute, saved, name) = first.unwrap();
+        assert_eq!(fs::read(substitute.join("other")).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&substitute).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(saved.join(&name)).unwrap(),
+            name.as_encoded_bytes()
+        );
+        assert_eq!(fs::read_dir(&saved).unwrap().count(), 1, "{suffix}");
+        for name in names {
+            assert_eq!(
+                fs::read(src.join("sub/nested").join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn hard_links_survive_a_staged_move_across_nested_directories() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("source");
+    let dst = tmp.path().join("copy");
+    fs::create_dir_all(src.join("one/deep")).unwrap();
+    fs::create_dir_all(src.join("two/deep")).unwrap();
+    fs::write(src.join("one/deep/text"), b"preserve both names").unwrap();
+    fs::hard_link(src.join("one/deep/text"), src.join("two/deep/alias")).unwrap();
+    fs::write(&dst, "keep this").unwrap();
+    let Outcome::Done(receipt) = Transfer::new(&src, &dst, Operation::Move)
+        .with(Collision::Replace(Stamp::read(&dst).unwrap()))
+        .run(&Control::default())
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(receipt.source_removed && !src.exists());
+    assert_eq!(fs::read(receipt.backup.unwrap()).unwrap(), b"keep this");
+    let a = dst.join("one/deep/text");
+    let b = dst.join("two/deep/alias");
+    assert_eq!(fs::read(&a).unwrap(), b"preserve both names");
+    assert_eq!(Stamp::read(&a).unwrap(), Stamp::read(&b).unwrap());
+    assert_eq!(fs::metadata(&b).unwrap().nlink(), 2);
+}
+
+#[test]
+fn an_interrupted_stage_does_not_keep_extending_a_file_at_a_new_location() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("source");
+    let dst = tmp.path().join("copy");
+    let moved = tmp.path().join("moved");
+    let bytes = vec![0xa5; 1024 * 1024];
+    fs::write(&src, &bytes).unwrap();
+    let mut observed = None;
+    let result =
+        Transfer::new(&src, &dst, Operation::Copy).run_observed(&Control::default(), |n| {
+            if observed.is_none() {
+                let file = stage_in(tmp.path()).join("payload");
+                fs::rename(&file, &moved).unwrap();
+                fs::write(&file, b"unrelated").unwrap();
+                observed = Some((file, n as usize));
+            }
+        });
+    assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+    let (file, n) = observed.unwrap();
+    assert!(n > 0 && n < bytes.len());
+    assert_eq!(fs::read(file).unwrap(), b"unrelated");
+    assert_eq!(fs::read(&moved).unwrap(), &bytes[..n]);
+    assert_eq!(fs::read(&src).unwrap(), bytes);
+    assert!(!dst.exists());
+}
+
+#[test]
+fn a_brief_move_of_any_active_staging_directory_prevents_publication() {
+    for suffix in ["payload/inner/deep", "payload/inner", "payload", ""] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        let dst = root.join("copy");
+        let moved = root.join("away");
+        fs::create_dir_all(src.join("inner/deep")).unwrap();
+        for name in ["one", "two"] {
+            fs::write(src.join("inner/deep").join(name), name).unwrap();
+        }
+        let mut writes = 0;
+        let result =
+            Transfer::new(&src, &dst, Operation::Copy).run_observed(&Control::default(), |_| {
+                writes += 1;
+                if writes == 1 {
+                    let stage = stage_in(root);
+                    let here = if suffix.is_empty() {
+                        stage
+                    } else {
+                        stage.join(suffix)
+                    };
+                    fs::rename(&here, &moved).unwrap();
+                    fs::rename(&moved, &here).unwrap();
+                }
+            });
+        assert_eq!(writes, 1, "{suffix}");
+        assert!(
+            matches!(result, Err(Failure::Changed)),
+            "{suffix}: {result:?}"
+        );
+        assert!(!dst.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        for name in ["one", "two"] {
+            assert_eq!(
+                fs::read(src.join("inner/deep").join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_siblings_and_completed_directory_watches_do_not_cancel_a_copy() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let input = root.join("source");
+    let output = root.join("copy");
+    fs::create_dir(&input).unwrap();
+    for i in 0..96 {
+        let dir = input.join(i.to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("entry"), [i]).unwrap();
+    }
+    let mut writes = 0;
+    let result =
+        Transfer::new(&input, &output, Operation::Copy).run_observed(&Control::default(), |_| {
+            writes += 1;
+            let sibling = root.join("sibling");
+            fs::create_dir(&sibling).unwrap();
+            fs::rename(sibling, root.join(format!("unrelated-{writes}"))).unwrap();
+        });
+    assert!(matches!(result, Ok(Outcome::Done(_))), "{result:?}");
+    assert_eq!(writes, 96);
+    for i in 0..96 {
+        assert_eq!(
+            fs::read(output.join(i.to_string()).join("entry")).unwrap(),
+            [i]
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_child_is_never_named_in_a_tree_that_moves_away() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("source");
+    let dst = root.join("copy");
+    let moved = root.join("away");
+    let bytes = vec![0x9a; 1024 * 1024];
+    fs::create_dir_all(src.join("inner")).unwrap();
+    fs::write(src.join("inner/large"), &bytes).unwrap();
+    let mut marks = Vec::new();
+    let result =
+        Transfer::new(&src, &dst, Operation::Copy).run_observed(&Control::default(), |n| {
+            marks.push(n);
+            if marks.len() == 1 {
+                let inner = stage_in(root).join("payload/inner");
+                fs::rename(&inner, &moved).unwrap();
+                fs::create_dir(&inner).unwrap();
+                fs::write(inner.join("large"), b"different").unwrap();
+            }
+        });
+    assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+    assert_eq!(marks.len(), 1);
+    assert!(marks[0] > 0 && marks[0] < bytes.len() as u64);
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(stage_in(root).join("payload/inner/large")).unwrap(),
+        b"different"
+    );
+    assert_eq!(fs::read(src.join("inner/large")).unwrap(), bytes);
+    assert!(!dst.exists());
+}
+
+#[test]
+fn a_child_in_progress_never_takes_over_a_new_name_or_a_replaced_scratch_file() {
+    for replace_writing in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        let dst = root.join("target");
+        let moved = root.join("away");
+        fs::create_dir(&src).unwrap();
+        let bytes = vec![0x37; 768 * 1024];
+        fs::write(src.join("writing"), &bytes).unwrap();
+        fs::write(&dst, b"approved previous target").unwrap();
+        let before = Stamp::read(&dst).unwrap();
+        let mut first = None;
+        let result = Transfer::new(&src, &dst, Operation::Move)
+            .with(Collision::Replace(before))
+            .run_observed(&Control::default(), |n| {
+                if first.is_some() {
+                    return;
+                }
+                let stage = stage_in(root);
+                let pending = stage.join("writing");
+                let child = stage.join("payload/writing");
+                assert!(!child.exists());
+                assert_eq!(fs::read(&pending).unwrap(), &bytes[..n as usize]);
+                let other = if replace_writing {
+                    fs::rename(&pending, &moved).unwrap();
+                    pending
+                } else {
+                    child
+                };
+                fs::write(&other, b"different").unwrap();
+                first = Some((other, n as usize));
+            });
+        let (substitute, position) = first.unwrap();
+        assert!(position > 0 && position < bytes.len());
+        if replace_writing {
+            assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+            assert_eq!(fs::read(moved).unwrap(), &bytes[..position]);
+        } else {
+            assert!(
+                matches!(result,Err(Failure::Io(ref e)) if e.kind()==std::io::ErrorKind::AlreadyExists),
+                "{result:?}"
+            );
+            assert!(!stage_in(root).join("writing").exists());
+        }
+        assert_eq!(fs::read(substitute).unwrap(), b"different");
+        assert_eq!(fs::read(src.join("writing")).unwrap(), bytes);
+        assert_eq!(Stamp::read(&dst).unwrap(), before);
+        assert_eq!(fs::read(dst).unwrap(), b"approved previous target");
+    }
+}

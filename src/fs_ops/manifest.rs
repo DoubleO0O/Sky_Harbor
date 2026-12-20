@@ -9,13 +9,22 @@ use super::{
     Control, Failure, Operation, Stamp, attributes, exclusive_rename,
     pin::{Parent, Stage, descriptor},
 };
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, StatxFlags, open, statx};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{
+        AtFlags, CWD, Mode, OFlags, StatxFlags,
+        inotify::{self, CreateFlags, WatchFlags as W},
+        linkat, mkdirat, open, statx, symlinkat, unlinkat,
+    },
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
+    os::fd::OwnedFd,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -81,6 +90,202 @@ impl Published<'_> {
     }
 }
 
+/// A single nonblocking event queue for a bounded set of pinned directories.
+/// Child activity is expected. Only movement or loss of the directory itself
+/// invalidates the operation, even if it returns to its old name.
+struct DirectoryWatch(OwnedFd);
+
+impl DirectoryWatch {
+    fn new() -> io::Result<Self> {
+        Ok(Self(inotify::init(
+            CreateFlags::CLOEXEC | CreateFlags::NONBLOCK,
+        )?))
+    }
+
+    fn add(&self, descriptor_path: &Path) -> io::Result<i32> {
+        self.watch(descriptor_path, W::empty())
+    }
+
+    fn watch(&self, dir: &Path, flags: W) -> io::Result<i32> {
+        Ok(inotify::add_watch(
+            &self.0,
+            dir,
+            flags | W::ONLYDIR | W::MOVE_SELF | W::DELETE_SELF,
+        )?)
+    }
+
+    // Poll without draining the queue. Any event, overflow or failed poll
+    // stops the pass. This cannot make a cross-filesystem operation atomic.
+    fn check(&self) -> Result<(), Failure> {
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        if poll(&mut fds, Some(&Default::default())) != Ok(0) {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+
+    fn leave(&self, wd: i32) -> Result<(), Failure> {
+        // Retire one completed subtree. Consume only our own IN_IGNORED.
+        // A queued change to this or any other directory must not be lost.
+        inotify::remove_watch(&self.0, wd).map_err(|_| Failure::Changed)?;
+        let mut buf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut reader = inotify::Reader::new(&self.0, &mut buf);
+        let event = reader.next().map_err(|_| Failure::Changed)?;
+        if event.wd() != wd
+            || event.events() != inotify::ReadFlags::IGNORED
+            || !reader.is_buffer_empty()
+        {
+            return Err(Failure::Changed);
+        }
+        self.check()
+    }
+}
+
+/// Pinned descriptors keep operations on the original trees. Also require
+/// both trees to be reachable at their expected locations before every
+/// removal, including after a potentially long read of a retired file.
+struct Cleanup<'a> {
+    holding: &'a Stage,
+    to: &'a Parent,
+    published: &'a Published<'a>,
+    changes: DirectoryWatch,
+}
+
+impl<'a> Cleanup<'a> {
+    fn new(
+        holding: &'a Stage,
+        from: &Parent,
+        to: &'a Parent,
+        published: &'a Published<'a>,
+    ) -> Result<Self, Failure> {
+        // Install the three parent watches before renaming the source.
+        // The two tree roots can be watched together after our own rename.
+        let unavailable =
+            |error| io::Error::other(format!("无法监听目录变化，未开始清理源文件（{error}）"));
+        let changes = DirectoryWatch::new().map_err(unavailable)?;
+        for dir in [
+            from.anchored_path(),
+            to.anchored_path(),
+            holding.anchored_path(),
+        ] {
+            changes.add(&dir).map_err(unavailable)?;
+        }
+        Ok(Self {
+            holding,
+            to,
+            published,
+            changes,
+        })
+    }
+
+    fn watch_roots(&self) -> Result<(), Failure> {
+        use rustix::fs::FileType;
+        if FileType::from_raw_mode(self.published.root.mode) == FileType::Directory {
+            // These are actual names below pinned parents. Neither final
+            // component is allowed to redirect the watch through a symlink.
+            self.changes.watch(self.published.path, W::DONT_FOLLOW)?;
+            self.changes
+                .watch(&self.holding.payload(), W::DONT_FOLLOW)?;
+            self.published.root.verify(self.published.path)?;
+            self.changes.check()?;
+        }
+        Ok(())
+    }
+
+    fn unlink(&self, entry: &Entry, name: &RetiredName, node: Stamp) -> Result<(), Failure> {
+        let leaf = name.path.file_name().ok_or(Failure::InvalidName)?;
+        let leaf = CString::new(leaf.as_encoded_bytes()).map_err(|_| Failure::InvalidName)?;
+        let flags = if entry.is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        self.holding
+            .verify_node(&resolve(&self.holding.payload(), &entry.relative), node)?;
+        self.to.verify()?;
+        self.published.root.verify(self.published.path)?;
+        self.published.checked_path(entry)?;
+        node.verify(&name.path)?;
+        // Resolve and encode everything before the last check. No second
+        // walk through /proc, and no path components above the pinned parent.
+        self.changes.check()?;
+        unlinkat(&name.parent, leaf.as_c_str(), flags).map_err(io::Error::from)?;
+        if !entry.relative.as_os_str().is_empty() {
+            // A move during the syscall must stop the pass immediately.
+            // Once the root itself is gone there is no recovery tree to
+            // report: the transaction checks both parents before its receipt.
+            self.changes.check()?;
+        }
+        Ok(())
+    }
+}
+
+struct RetiredName {
+    parent: File,
+    path: PathBuf,
+}
+
+impl RetiredName {
+    fn pin(holding: &Stage, entry: &Entry) -> io::Result<Self> {
+        let (parent, path) = holding.pin_payload(&entry.relative)?;
+        Ok(Self { parent, path })
+    }
+}
+
+/// Keep a syncable parent open *before* changing its entries. Opening it
+/// after a removal could miss an intervening writeback error. Check the first
+/// removal, then each group of siblings and any partial group before switching
+/// parents. The final root rename/removal has its own parent sync.
+#[derive(Default)]
+struct RemovalSync {
+    parent: Option<(File, Stamp)>,
+    pending: usize,
+    first: bool,
+}
+
+impl RemovalSync {
+    fn prepare(&mut self, name: &RetiredName, entry: &Entry) -> Result<(), Failure> {
+        if entry.relative.as_os_str().is_empty() {
+            self.flush()?;
+            self.parent = None;
+            return Ok(());
+        }
+        let id = Stamp::from_metadata(&name.parent.metadata()?);
+        if self
+            .parent
+            .as_ref()
+            .is_some_and(|(_, last)| last.same_node(id))
+        {
+            return Ok(());
+        }
+        self.flush()?;
+        let dir = File::open(descriptor(&name.parent))?;
+        self.parent = Some((dir, id));
+        self.first = true;
+        Ok(())
+    }
+
+    fn removed(&mut self, changes: &DirectoryWatch) -> Result<(), Failure> {
+        if self.parent.is_some() {
+            self.pending += 1;
+            if self.first || self.pending == PENDING_FILES {
+                self.flush()?;
+                changes.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Failure> {
+        if self.pending > 0 {
+            self.parent.as_ref().ok_or(Failure::Changed)?.0.sync_all()?;
+            self.pending = 0;
+            self.first = false;
+        }
+        Ok(())
+    }
+}
+
 /// Only our own unlink may advance the generation of a remaining alias.
 /// Hold that inode across the unlink and remember its new stamp and link count.
 #[derive(Default)]
@@ -93,9 +298,10 @@ impl RetiredFiles {
     fn remove(
         &mut self,
         entry: &Entry,
-        origin: &Path,
-        published: &Published<'_>,
+        name: &RetiredName,
+        cleanup: &Cleanup<'_>,
     ) -> Result<(), Failure> {
+        let origin = &name.path;
         let key = (entry.source.device, entry.source.inode);
         let root = entry.relative.as_os_str().is_empty();
         let meta = fs::symlink_metadata(origin)?;
@@ -115,9 +321,7 @@ impl RetiredFiles {
 
         if links > 1 {
             let pinned = open_input(origin, node)?;
-            published.checked_path(entry)?;
-            node.verify(origin)?;
-            fs::remove_file(origin)?;
+            cleanup.unlink(entry, name, node)?;
             let after = pinned.metadata()?;
             let stamp = Stamp::from_metadata(&after);
             if !node.same_after_rename(stamp) || after.nlink() != links - 1 {
@@ -150,10 +354,7 @@ impl RetiredFiles {
         if root && entry.hash.is_none() {
             entry.access()?.verify_link(origin, true)?;
         }
-        published.checked_path(entry)?;
-        node.verify(origin)?;
-        fs::remove_file(origin)?;
-        Ok(())
+        cleanup.unlink(entry, name, node)
     }
 }
 
@@ -274,10 +475,20 @@ impl Manifest {
         control: &Control,
         progress: &mut dyn FnMut(u64),
     ) -> Result<Self, Failure> {
-        let device = Stamp::read(source)?.device;
+        let meta = fs::symlink_metadata(source)?;
+        let device = meta.dev();
         let mut journal = Self::default();
         let dest = staging.payload();
+        let parent = File::open(staging.anchored_path())?;
+        let changes = if meta.is_dir() {
+            let watch = DirectoryWatch::new()?;
+            watch.add(&descriptor(&parent))?;
+            Some(watch)
+        } else {
+            None
+        };
         let mut work = Traversal {
+            changes,
             root: &dest,
             mount: mount_id(source)?,
             staging,
@@ -290,9 +501,13 @@ impl Manifest {
             pending: Vec::with_capacity(PENDING_FILES),
             sync: FileSync::new(control),
         };
-        work.stage(&mut journal, source, &dest, 0)?;
+        work.staging.verify()?;
+        work.stage(&mut journal, source, &dest, &parent, 0)?;
         work.verify_files()?;
         work.finish_links(&mut journal, &dest)?;
+        if let Some(changes) = work.changes {
+            changes.check()?;
+        }
         Ok(journal)
     }
     pub fn root_digest(&self) -> Option<[u8; 32]> {
@@ -320,6 +535,13 @@ impl Manifest {
         Ok(self
             .verify_target(destination, Operation::Copy, control)?
             .root)
+    }
+    pub fn staged_root(&self) -> Result<Stamp, Failure> {
+        self.entries
+            .last()
+            .filter(|entry| entry.relative.as_os_str().is_empty())
+            .map(|entry| entry.copy)
+            .ok_or(Failure::Changed)
     }
     pub fn check_stage(&self, payload: &Path, control: &Control) -> Result<(), Failure> {
         for entry in &self.entries {
@@ -435,16 +657,18 @@ impl Manifest {
         self.check_source(source, control)?;
         let holding = Stage::new(from, ".sky-harbor-retired-")?;
         let retired = holding.payload();
+        let cleanup = Cleanup::new(&holding, from, to, published)?;
         from.verify()?;
         to.verify()?;
         holding.verify()?;
         control.check()?;
+        cleanup.changes.check()?;
         // The entire tree has been published, read back and synced. Commit
         // removal in one same-directory rename. Cancellation never removes a
         // subset of children from a still-visible source tree.
         exclusive_rename(source, &retired)?;
         let recovery = || Failure::Recovery {
-            path: holding.visible.join("payload"),
+            path: holding.recovery_path(),
         };
         let validate = || -> Result<(), Failure> {
             for entry in &self.entries {
@@ -464,46 +688,58 @@ impl Manifest {
             from.verify()?;
             holding.sync()?;
             from.sync()?;
-            Ok(())
+            holding.verify()?;
+            to.verify()?;
+            published.root.verify(published.path)?;
+            cleanup.changes.check()
         };
         if let Err(err) = validate() {
+            // Never restore a substitute to the original name, or report a
+            // rollback to a directory that has itself moved away.
+            from.verify().map_err(|_| recovery())?;
+            holding.verify().map_err(|_| recovery())?;
+            let root = self.entries.last().ok_or_else(recovery)?;
+            if !Stamp::read(&retired).is_ok_and(|s| root.source.same_node(s)) {
+                return Err(recovery());
+            }
             exclusive_rename(&retired, source).map_err(|_| recovery())?;
             from.sync()?;
             return Err(err);
         }
-        Self::clear_retired(&self.entries, &holding, published).map_err(|_| recovery())
+        Self::clear_retired(&self.entries, &cleanup).map_err(|_| recovery())
     }
 
     fn clear_retired<'a>(
         entries: impl IntoIterator<Item = &'a Entry>,
-        holding: &Stage,
-        published: &Published<'_>,
+        cleanup: &Cleanup<'_>,
     ) -> Result<(), Failure> {
         // No interruptible work past this point. The stage owns only the
         // explicitly verified manifest. Unlisted entries can never be unlinked.
+        cleanup.watch_roots()?;
         let mut files = RetiredFiles::default();
+        let mut sync = RemovalSync::default();
         for entry in entries {
-            let (_parent, origin) = holding.pin_retired(&entry.relative)?;
+            let name = RetiredName::pin(cleanup.holding, entry)?;
+            sync.prepare(&name, entry)?;
             if entry.is_dir {
-                published.checked_path(entry)?;
                 // Removing verified children advances the directory times.
                 // Retain an independent check on its identity and metadata.
                 let dir = OpenOptions::new()
                     .read(true)
                     .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
-                    .open(&origin)?;
+                    .open(&name.path)?;
                 let actual = Stamp::from_metadata(&dir.metadata()?);
                 if !entry.source.same_node(actual) {
                     return Err(Failure::Changed);
                 }
                 entry.access()?.verify(&dir, true)?;
-                actual.verify(&origin)?;
-                fs::remove_dir(&origin)?;
+                cleanup.unlink(entry, &name, actual)?;
             } else {
-                files.remove(entry, &origin, published)?;
+                files.remove(entry, &name, cleanup)?;
             }
+            sync.removed(&cleanup.changes)?;
         }
-        Ok(())
+        sync.flush()
     }
 }
 
@@ -516,6 +752,9 @@ fn resolve(base: &Path, relative: &Path) -> PathBuf {
 }
 
 struct Traversal<'a> {
+    // Only the private stage and active ancestors are watched, at most
+    // MAX_DEPTH + 2 directories. A flat copy needs no per-file watch.
+    changes: Option<DirectoryWatch>,
     root: &'a Path,
     mount: u64,
     staging: &'a mut Stage,
@@ -563,7 +802,8 @@ impl Traversal<'_> {
             // Creating an alias changes ctime. An edit that restores mtime
             // could otherwise be mistaken for our own link operation. Check
             // the bytes once per inode before accepting its final generation.
-            let meta = fs::symlink_metadata(&group.first)?;
+            let (_pin, first) = self.staging.pin_payload(&group.first)?;
+            let meta = fs::symlink_metadata(&first)?;
             let actual = Stamp::from_metadata(&meta);
             if !group.stamp.same_after_rename(actual)
                 || meta.nlink() != group.count
@@ -571,14 +811,14 @@ impl Traversal<'_> {
             {
                 return Err(Failure::Changed);
             }
-            let mut file = open_input(&group.first, actual)?;
+            let mut file = open_input(&first, actual)?;
             if read_digest(&mut file, actual.length, self.control, &mut self.buffer)?
                 != Some(group.hash)
             {
                 return Err(Failure::Verification);
             }
             group.access.verify(&file, self.moving)?;
-            actual.verify(&group.first)?;
+            actual.verify(&first)?;
             group.stamp = actual;
         }
         for entry in &mut journal.entries {
@@ -594,7 +834,8 @@ impl Traversal<'_> {
         &mut self,
         journal: &mut Manifest,
         source: &Path,
-        dest: &Path,
+        path: &Path,
+        parent: &File,
         depth: usize,
     ) -> Result<(), Failure> {
         self.control.check()?;
@@ -603,15 +844,36 @@ impl Traversal<'_> {
         if depth > MAX_DEPTH || stamp.device != self.device || mount_id(source)? != self.mount {
             return Err(Failure::Unsupported);
         }
+        let leaf = path.file_name().ok_or(Failure::InvalidName)?;
+        let dest = &descriptor(parent).join(leaf);
+        let leaf = CString::new(leaf.as_encoded_bytes()).map_err(|_| Failure::InvalidName)?;
+        let leaf = leaf.as_c_str();
+        // Source opens, link reads and mount checks can block. Recheck the
+        // location after them, at the actual point of creation.
+        let before_create = |stage: &Stage| -> Result<(), Failure> {
+            self.control.check()?;
+            if depth == 0 {
+                stage.verify()?;
+            } else {
+                let directory = path.parent().ok_or(Failure::InvalidName)?;
+                stage.verify_node(directory, Stamp::from_metadata(&parent.metadata()?))?;
+            }
+            if let Some(changes) = &self.changes {
+                changes.check()?;
+            }
+            Ok(())
+        };
         let mut hash = None;
         let mut created = None;
         let mut access = None;
         if meta.is_symlink() {
             let text = fs::read_link(source)?;
-            symlink(&text, dest)?;
+            before_create(self.staging)?;
+            symlinkat(&text, parent, leaf).map_err(io::Error::from)?;
             let link = open_link(dest)?;
             let initial = Stamp::from_metadata(&link.metadata()?);
-            self.staging.track(dest, initial, false)?;
+            self.staging.track(path, initial, false)?;
+            self.staging.verify_node(path, initial)?;
             if fs::read_link(dest)? != text {
                 return Err(Failure::Verification);
             }
@@ -631,28 +893,12 @@ impl Traversal<'_> {
             if Stamp::from_metadata(&input.metadata()?) != stamp {
                 return Err(Failure::Changed);
             }
-            fs::create_dir(dest)?;
+            before_create(self.staging)?;
+            mkdirat(parent, leaf, Mode::RWXU | Mode::RWXG | Mode::RWXO).map_err(io::Error::from)?;
             let directory = Stamp::read(dest)?;
-            self.staging.track(dest, directory, true)?;
-            let mut planned = 0usize;
-            // Keep the original directory pinned across progress callbacks.
-            // A replacement named like it cannot redirect subsequent reads.
-            for entry in fs::read_dir(descriptor(&input))? {
-                self.control.check()?;
-                let entry = entry?;
-                self.stage(
-                    journal,
-                    &entry.path(),
-                    &dest.join(entry.file_name()),
-                    depth + 1,
-                )?;
-                planned += 1;
-            }
-            // A directory is never committed before all its file contents.
-            self.verify_files()?;
-            if depth == 0 {
-                journal.root_children = planned;
-            }
+            self.staging.track(path, directory, true)?;
+            // Keep both directories pinned across progress callbacks. Use the
+            // logical path only for the journal, never to create descendants.
             let f = OpenOptions::new()
                 .read(true)
                 .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
@@ -660,11 +906,32 @@ impl Traversal<'_> {
             if !directory.same_node(Stamp::from_metadata(&f.metadata()?)) {
                 return Err(Failure::Changed);
             }
+            let wd = self
+                .changes
+                .as_ref()
+                .ok_or(Failure::Changed)?
+                .add(&descriptor(&f))?;
+            self.staging.verify_node(path, directory)?;
+            let mut planned = 0usize;
+            for entry in fs::read_dir(descriptor(&input))? {
+                self.control.check()?;
+                let entry = entry?;
+                let name = entry.file_name();
+                self.stage(journal, &entry.path(), &path.join(&name), &f, depth + 1)?;
+                planned += 1;
+            }
+            // A directory is never committed before all its file contents.
+            self.verify_files()?;
+            if depth == 0 {
+                journal.root_children = planned;
+            }
+            self.staging.verify_node(path, directory)?;
             // Capture our own last change before syncing. An intervening edit
             // must not become the baseline for a nested directory.
             let (proof, written) = attributes::apply(&input, &meta, &f, self.moving)?;
             f.sync_all()?;
             verify_directory(&f, &proof, planned, self.moving, self.control)?;
+            self.changes.as_ref().ok_or(Failure::Changed)?.leave(wd)?;
             created = Some(written);
             if depth == 0 || self.moving {
                 access = Some(Arc::new(proof));
@@ -672,26 +939,24 @@ impl Traversal<'_> {
         } else if meta.is_file()
             && let Some(group) = self.links.get_mut(&(meta.dev(), meta.ino()))
         {
-            if !group.stamp.same_after_rename(Stamp::read(&group.first)?)
+            let (_pin, first) = self.staging.pin_payload(&group.first)?;
+            if !group.stamp.same_after_rename(Stamp::read(&first)?)
                 || meta.nlink() != group.expected
             {
                 return Err(Failure::Changed);
             }
-            fs::hard_link(&group.first, dest).map_err(|_| Failure::Metadata)?;
-            self.staging.track(dest, Stamp::read(dest)?, false)?;
+            before_create(self.staging)?;
+            linkat(CWD, &first, parent, leaf, AtFlags::empty()).map_err(|_| Failure::Metadata)?;
+            let linked = Stamp::read(dest)?;
+            self.staging.track(path, linked, false)?;
+            self.staging.verify_node(path, linked)?;
             group.count += 1;
             access = Some(group.access.clone());
             hash = Some(group.hash);
         } else if meta.is_file() {
             let mut input = open_input(source, stamp)?;
-            let mut output = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(dest)?;
-            self.staging
-                .track(dest, Stamp::from_metadata(&output.metadata()?), false)?;
+            before_create(self.staging)?;
+            let (mut output, writing, identity) = self.staging.create_output(depth == 0)?;
             let mut digest = Sha256::new();
             let mut copied = 0u64;
             loop {
@@ -707,14 +972,41 @@ impl Traversal<'_> {
                 if copied > stamp.length {
                     return Err(Failure::Changed);
                 }
+                self.control.check()?;
+                self.staging.verify_node(&writing, identity)?;
+                if let Some(changes) = &self.changes {
+                    changes.check()?;
+                }
                 output.write_all(&self.buffer[..n])?;
                 digest.update(&self.buffer[..n]);
                 journal.bytes += n as u64;
-                (self.progress)(journal.bytes);
+                // A progress observer may move the current subtree.
+                // Only expose a child's name once its last byte is there.
+                if depth == 0 || copied < stamp.length {
+                    (self.progress)(journal.bytes);
+                }
+                self.control.check()?;
+                self.staging.verify_node(&writing, identity)?;
+                if let Some(changes) = &self.changes {
+                    changes.check()?;
+                }
             }
             self.control.check()?;
+            self.staging.verify_node(&writing, identity)?;
             if copied != stamp.length || stamp != Stamp::from_metadata(&input.metadata()?) {
                 return Err(Failure::Changed);
+            }
+            if depth > 0 {
+                self.staging
+                    .place_output(parent, path, leaf, before_create)?;
+                if copied > 0 {
+                    (self.progress)(journal.bytes);
+                    self.control.check()?;
+                    self.staging.verify_node(path, identity)?;
+                    if let Some(changes) = &self.changes {
+                        changes.check()?;
+                    }
+                }
             }
             let expected: [u8; 32] = digest.finalize().into();
             let (proof, written) = attributes::apply(&input, &meta, &output, self.moving)?;
@@ -723,6 +1015,21 @@ impl Traversal<'_> {
             }
             if written.length != stamp.length {
                 return Err(Failure::Verification);
+            }
+            // On the first small data write of a tree, check for delayed
+            // allocation or I/O failure before filling the first batch.
+            // This is in addition to each file's full sync and readback.
+            if depth > 0
+                && journal.bytes == copied
+                && (1..=BLOCK as u64).contains(&copied)
+                && meta.nlink() == 1
+            {
+                output.sync_data()?;
+                self.control.check()?;
+                self.staging.verify_node(path, identity)?;
+                if let Some(changes) = &self.changes {
+                    changes.check()?;
+                }
             }
             created = Some(written);
             self.pending.push(PendingFile {
@@ -740,7 +1047,10 @@ impl Traversal<'_> {
                 self.links.insert(
                     (meta.dev(), meta.ino()),
                     LinkGroup {
-                        first: dest.to_owned(),
+                        first: path
+                            .strip_prefix(self.root)
+                            .map_err(|_| Failure::Changed)?
+                            .to_path_buf(),
                         stamp: written,
                         hash: expected,
                         count: 1,
@@ -759,7 +1069,7 @@ impl Traversal<'_> {
             return Err(Failure::Changed);
         }
         journal.entries.push(Entry {
-            relative: dest
+            relative: path
                 .strip_prefix(self.root)
                 .map_err(|_| Failure::Changed)?
                 .to_path_buf(),

@@ -164,6 +164,12 @@ impl EntryId {
     }
 }
 
+fn current_directory(file: &File, id: DirectoryId) -> Option<PathBuf> {
+    fs::read_link(descriptor(file))
+        .ok()
+        .filter(|p| p.is_absolute() && id.verify(p).is_ok())
+}
+
 pub(super) struct Parent {
     file: File,
     path: PathBuf,
@@ -210,6 +216,14 @@ impl Parent {
     }
     pub fn verify(&self) -> Result<(), Failure> {
         self.id.verify(&self.path)
+    }
+    /// For a recovery message only. Never use a discovered path for writes.
+    pub fn current_entry(&self, name: &Path, expected: Stamp) -> Option<PathBuf> {
+        let dir = current_directory(&self.file, self.id)?;
+        let pinned = self.entry(name).ok()?;
+        expected.verify(&pinned).ok()?;
+        self.id.verify(&dir).ok()?;
+        Some(dir.join(name.file_name()?))
     }
     pub fn device(&self) -> u64 {
         self.id.device
@@ -260,12 +274,67 @@ impl Stage {
             retained: false,
         })
     }
-    pub fn payload(&self) -> PathBuf {
-        descriptor(&self.dir).join("payload")
+    pub fn anchored_path(&self) -> PathBuf {
+        descriptor(&self.dir)
     }
-    /// Pin the immediate parent, not just the retired tree. A newly inserted
-    /// link or mount at any intermediate component must not redirect unlink.
-    pub fn pin_retired(&self, relative: &Path) -> io::Result<(File, PathBuf)> {
+    pub fn payload(&self) -> PathBuf {
+        self.anchored_path().join("payload")
+    }
+    /// One writer owns a stage. Keep an incomplete tree member outside
+    /// payload, even on filesystems without anonymous temporary files.
+    pub fn create_output(&mut self, root: bool) -> Result<(File, PathBuf, Stamp), Failure> {
+        let name = if root { "payload" } else { "writing" };
+        let output = File::from(
+            openat(
+                &self.dir,
+                name,
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(io::Error::from)?,
+        );
+        let id = Stamp::from_metadata(&output.metadata()?);
+        let path = self.anchored_path().join(name);
+        self.track(&path, id, false)?;
+        Ok((output, path, id))
+    }
+
+    /// Install a complete child in the still-private tree. Move its cleanup
+    /// record along with the file. A foreign name on either side is never
+    /// adopted into the creation log.
+    pub fn place_output(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        leaf: &std::ffi::CStr,
+        check: impl FnOnce(&Self) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let relative = path
+            .strip_prefix(self.anchored_path())
+            .map_err(|_| Failure::Changed)?
+            .to_owned();
+        let (old, id, directory) = self.created.last().ok_or(Failure::Changed)?;
+        if *directory || old != Path::new("writing") {
+            return Err(Failure::Changed);
+        }
+        let id = *id;
+        self.verify_node(&self.anchored_path().join(old), id)?;
+        check(self)?;
+        rustix::fs::renameat_with(
+            &self.dir,
+            c"writing",
+            parent,
+            leaf,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)?;
+        self.created.last_mut().ok_or(Failure::Changed)?.0 = relative;
+        self.verify_node(path, id)
+    }
+
+    /// Pin the immediate parent within this stage. Never follow an intermediate
+    /// symlink or cross a mount while resolving a hard link or a retired name.
+    pub fn pin_payload(&self, relative: &Path) -> io::Result<(File, PathBuf)> {
         let item = if relative.as_os_str().is_empty() {
             PathBuf::from("payload")
         } else {
@@ -293,6 +362,33 @@ impl Stage {
     }
     pub fn verify(&self) -> Result<(), Failure> {
         self.identity.verify(&self.visible)
+    }
+    /// Validate the live name independently of the handle used for writes.
+    /// A held directory can move while the worker is reporting progress.
+    pub fn verify_node(&self, path: &Path, expected: Stamp) -> Result<(), Failure> {
+        self.verify()?;
+        let relative = path
+            .strip_prefix(descriptor(&self.dir))
+            .map_err(|_| Failure::Changed)?;
+        let fd = openat2(
+            &self.dir,
+            relative,
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+        )
+        .map_err(|_| Failure::Changed)?;
+        if !expected.same_node(Stamp::from_metadata(&File::from(fd).metadata()?)) {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+    /// If an ancestor was renamed, report the location that still names this
+    /// private directory. Never treat a recycled path as proof of identity.
+    pub fn recovery_path(&self) -> PathBuf {
+        let visible =
+            current_directory(&self.dir, self.identity).unwrap_or_else(|| self.visible.clone());
+        visible.join("payload")
     }
     pub fn retain(&mut self) {
         self.retained = true;

@@ -1,6 +1,7 @@
 //! Exercise the exact gap between the last successful content check and
 //! retirement without relying on thread scheduling or a slow device.
 use super::*;
+use std::os::unix::fs::symlink;
 
 fn edit_same_size(path: &Path) {
     let meta = fs::symlink_metadata(path).unwrap();
@@ -55,9 +56,10 @@ fn exercise_late_edit(phase: Edit) {
     assert_eq!(fs::read(&output).unwrap(), b"source");
     if matches!(phase, Edit::DuringCleanup) {
         let holding = Stage::new(&from, ".sky-harbor-retired-").unwrap();
+        let cleanup = Cleanup::new(&holding, &from, &to, &published).unwrap();
         exclusive_rename(&source, &holding.payload()).unwrap();
         edit_same_size(&output);
-        let result = Manifest::clear_retired(&manifest.entries, &holding, &published);
+        let result = Manifest::clear_retired(&manifest.entries, &cleanup);
         assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
         let retained = holding.visible.join("payload/member");
         drop(holding);
@@ -119,6 +121,7 @@ fn retired_write(links: usize, edit: bool) {
         .verify_target(&destination, Operation::Move, &control)
         .unwrap();
     let holding = Stage::new(&parent, ".sky-harbor-retired-").unwrap();
+    let cleanup = Cleanup::new(&holding, &parent, &parent, &published).unwrap();
     exclusive_rename(&source, &holding.payload()).unwrap();
     let last = &manifest.entries[links - 1].relative;
     let retained = resolve(&holding.visible.join("payload"), last);
@@ -133,7 +136,7 @@ fn retired_write(links: usize, edit: bool) {
             observed = true;
         }
     });
-    let result = Manifest::clear_retired(entries, &holding, &published);
+    let result = Manifest::clear_retired(entries, &cleanup);
     assert!(observed);
     drop(holding);
     for entry in manifest.entries.iter().take(links) {
@@ -171,8 +174,11 @@ fn unchanged_roots_and_hard_link_groups_finish_retirement() {
 #[test]
 fn an_edit_before_the_post_unlink_stat_still_needs_a_digest_check() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = tmp.path().join("first");
-    let last = tmp.path().join("last");
+    let parent = Parent::open(tmp.path(), None).unwrap();
+    let holding = Stage::new(&parent, ".sky-harbor-retired-").unwrap();
+    fs::create_dir(holding.payload()).unwrap();
+    let first = holding.payload().join("first");
+    let last = holding.payload().join("last");
     let copy = tmp.path().join("published");
     fs::create_dir(&copy).unwrap();
     fs::write(&first, b"source").unwrap();
@@ -203,7 +209,9 @@ fn an_edit_before_the_post_unlink_stat_still_needs_a_digest_check() {
         (source.device, source.inode),
         (Stamp::from_metadata(&after), after.nlink()),
     );
-    let result = files.remove(&entry, &last, &published);
+    let cleanup = Cleanup::new(&holding, &parent, &parent, &published).unwrap();
+    let name = RetiredName::pin(&holding, &entry).unwrap();
+    let result = files.remove(&entry, &name, &cleanup);
     assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
     assert_eq!(fs::read(last).unwrap(), b"edited");
     assert_eq!(fs::read(copy.join("last")).unwrap(), b"source");
@@ -406,11 +414,12 @@ fn root_metadata_written_at_retirement_is_not_discarded() {
             .verify_target(&destination, Operation::Move, &control)
             .unwrap();
         let holding = Stage::new(&parent, ".sky-harbor-retired-").unwrap();
+        let cleanup = Cleanup::new(&holding, &parent, &parent, &published).unwrap();
         let key = "user.test";
         // An update before the private rename can share its new ctime.
         setxattr(&source, key, b"save", XattrFlags::empty()).unwrap();
         exclusive_rename(&source, &holding.payload()).unwrap();
-        let result = Manifest::clear_retired(&manifest.entries, &holding, &published);
+        let result = Manifest::clear_retired(&manifest.entries, &cleanup);
         assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
         let mut buf = [0u8; 16];
         let n = getxattr(holding.payload(), key, &mut buf[..]).unwrap();
@@ -494,4 +503,213 @@ fn updating_a_link_timestamp_never_retimes_a_substituted_name() {
     assert_eq!(fs::read_link(staged).unwrap(), Path::new("other"));
     assert_eq!(fs::read_link(saved).unwrap(), Path::new("missing"));
     assert!(matches!(open_link(&other), Err(Failure::Changed)));
+}
+
+#[test]
+fn cleanup_stops_if_the_destination_parent_moves_after_the_first_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let from = Parent::open(root, None).unwrap();
+    let original = root.join("source");
+    let target = root.join("target");
+    let moved = root.join("moved");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&target).unwrap();
+    let to = Parent::open(&target, None).unwrap();
+    let path = to.entry(Path::new("copy")).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(original.join(name), name).unwrap();
+    }
+    let control = Control::default();
+    let mut stage = Stage::new(&to, ".sky-harbor-part-").unwrap();
+    let manifest = Manifest::build(&original, &mut stage, true, &control, &mut |_| {}).unwrap();
+    stage.sync().unwrap();
+    exclusive_rename(&stage.payload(), &path).unwrap();
+    stage.published();
+    to.sync().unwrap();
+    let published = manifest
+        .verify_target(&path, Operation::Move, &control)
+        .unwrap();
+    let holding = Stage::new(&from, ".sky-harbor-retired-").unwrap();
+    let cleanup = Cleanup::new(&holding, &from, &to, &published).unwrap();
+    exclusive_rename(&original, &holding.payload()).unwrap();
+    let retained = holding.visible.join("payload");
+    let entries = manifest.entries.iter().enumerate().map(|(index, entry)| {
+        if index == 1 {
+            assert!(!retained.join(&manifest.entries[0].relative).exists());
+            fs::rename(&target, &moved).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("copy"), "unrelated").unwrap();
+        }
+        entry
+    });
+    let result = Manifest::clear_retired(entries, &cleanup);
+    drop(holding);
+    assert_eq!(fs::read(target.join("copy")).unwrap(), b"unrelated");
+    for entry in &manifest.entries[..3] {
+        let name = &entry.relative;
+        assert_eq!(
+            fs::read(moved.join("copy").join(name)).unwrap(),
+            name.as_os_str().as_encoded_bytes()
+        );
+    }
+    assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+    assert_eq!(fs::read_dir(&retained).unwrap().count(), 2);
+    for entry in &manifest.entries[1..3] {
+        let name = &entry.relative;
+        assert_eq!(
+            fs::read(retained.join(name)).unwrap(),
+            name.as_os_str().as_encoded_bytes()
+        );
+    }
+}
+
+#[test]
+fn renamed_recovery_locations_keep_remaining_names_and_report_the_original_directory() {
+    for move_parent in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let folder = root.join("input");
+        let original = folder.join("source");
+        let moved = root.join("moved");
+        fs::create_dir_all(&original).unwrap();
+        let from = Parent::open(&folder, None).unwrap();
+        let to = Parent::open(root, None).unwrap();
+        let path = to.entry(Path::new("copy")).unwrap();
+        fs::write(original.join("a"), b"original").unwrap();
+        fs::hard_link(original.join("a"), original.join("b")).unwrap();
+        let control = Control::default();
+        let mut stage = Stage::new(&to, ".sky-harbor-part-").unwrap();
+        let manifest = Manifest::build(&original, &mut stage, true, &control, &mut |_| {}).unwrap();
+        stage.sync().unwrap();
+        exclusive_rename(&stage.payload(), &path).unwrap();
+        stage.published();
+        to.sync().unwrap();
+        let published = manifest
+            .verify_target(&path, Operation::Move, &control)
+            .unwrap();
+        let holding = Stage::new(&from, ".sky-harbor-retired-").unwrap();
+        let cleanup = Cleanup::new(&holding, &from, &to, &published).unwrap();
+        exclusive_rename(&original, &holding.payload()).unwrap();
+        let old = holding.visible.join("payload");
+        let saved = if move_parent {
+            moved.join(old.strip_prefix(&folder).unwrap())
+        } else {
+            moved.join("payload")
+        };
+        let entries = manifest.entries.iter().enumerate().map(|(index, entry)| {
+            if index == 1 {
+                assert!(!old.join(&manifest.entries[0].relative).exists());
+                let rename = if move_parent {
+                    &folder
+                } else {
+                    &holding.visible
+                };
+                fs::rename(rename, &moved).unwrap();
+                fs::create_dir_all(&old).unwrap();
+                fs::write(old.join(&entry.relative), b"different").unwrap();
+            }
+            entry
+        });
+        let result = Manifest::clear_retired(entries, &cleanup);
+        assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+        assert_eq!(holding.recovery_path(), saved);
+        drop(holding);
+        let last = &manifest.entries[1].relative;
+        assert_eq!(fs::read(old.join(last)).unwrap(), b"different");
+        assert_eq!(fs::read(saved.join(last)).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&saved).unwrap().count(), 1);
+        assert_eq!(fs::read(path.join("a")).unwrap(), b"original");
+        assert_eq!(fs::read(path.join("b")).unwrap(), b"original");
+        assert_eq!(fs::metadata(path.join("b")).unwrap().nlink(), 2);
+    }
+}
+
+#[test]
+fn cleanup_remembers_transient_moves_but_ignores_unrelated_siblings() {
+    for moved in [
+        "sibling",
+        "target",
+        "input",
+        "holding",
+        "payload",
+        "published",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let folder = root.join("input");
+        let source = folder.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let from = Parent::open(&folder, None).unwrap();
+        let to = Parent::open(&target, None).unwrap();
+        let path = to.entry(Path::new("copy")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(source.join(name), name).unwrap();
+        }
+        let control = Control::default();
+        let mut stage = Stage::new(&to, ".sky-harbor-part-").unwrap();
+        let manifest = Manifest::build(&source, &mut stage, true, &control, &mut |_| {}).unwrap();
+        stage.sync().unwrap();
+        exclusive_rename(&stage.payload(), &path).unwrap();
+        stage.published();
+        to.sync().unwrap();
+        let published = manifest
+            .verify_target(&path, Operation::Move, &control)
+            .unwrap();
+        let holding = Stage::new(&from, ".sky-harbor-retired-").unwrap();
+        let cleanup = Cleanup::new(&holding, &from, &to, &published).unwrap();
+        exclusive_rename(&source, &holding.payload()).unwrap();
+        let entries = manifest.entries.iter().enumerate().map(|(index, entry)| {
+            if index == 1 {
+                assert!(
+                    !holding
+                        .payload()
+                        .join(&manifest.entries[0].relative)
+                        .exists()
+                );
+                let away = root.join("away");
+                let sibling = target.join("other");
+                let payload = holding.visible.join("payload");
+                let visible = target.join("copy");
+                let changed = match moved {
+                    "payload" => &payload,
+                    "published" => &visible,
+                    "target" => &target,
+                    "input" => &folder,
+                    "holding" => &holding.visible,
+                    _ => {
+                        fs::create_dir(&sibling).unwrap();
+                        &sibling
+                    }
+                };
+                fs::rename(changed, &away).unwrap();
+                fs::rename(&away, changed).unwrap();
+                holding.verify().unwrap();
+                to.verify().unwrap();
+                from.verify().unwrap();
+            }
+            entry
+        });
+        let result = Manifest::clear_retired(entries, &cleanup);
+        for name in ["a", "b"] {
+            assert_eq!(fs::read(path.join(name)).unwrap(), name.as_bytes());
+        }
+        if moved == "sibling" {
+            result.unwrap();
+            assert!(!holding.payload().exists());
+            assert!(target.join("other").is_dir());
+        } else {
+            assert!(
+                matches!(result, Err(Failure::Changed)),
+                "{moved}: {result:?}"
+            );
+            let last = &manifest.entries[1].relative;
+            assert_eq!(
+                fs::read(holding.payload().join(last)).unwrap(),
+                last.as_os_str().as_encoded_bytes()
+            );
+        }
+    }
 }

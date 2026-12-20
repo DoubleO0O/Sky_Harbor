@@ -86,6 +86,27 @@ fn partial(destination: &Path, recovery: Option<PathBuf>, reason: impl ToString)
     }
 }
 
+/// Keep the historical publication path for refresh and diagnosis. Only add a
+/// current location if the pinned parent and the exact published entry agree.
+fn describe_location(mut failure: Failure, parent: &Parent, stamp: Stamp) -> Failure {
+    if let Failure::Published {
+        destination,
+        reason,
+        ..
+    } = &mut failure
+    {
+        match parent.current_entry(destination, stamp) {
+            Some(current) if current != *destination => {
+                reason.push_str("\n    目标目录已移动，核对到的目标 ");
+                reason.push_str(&crate::path_text::display_name(current.as_os_str()));
+            }
+            None => reason.push_str("\n    无法确认目标现址，请核对原卷和目录"),
+            _ => {}
+        }
+    }
+    failure
+}
+
 fn interrupted_copy(destination: &Path, backup: Option<PathBuf>, cause: Failure) -> Failure {
     match cause {
         Failure::Cancelled => partial(destination, backup, "已停止核对副本，源文件仍在原位置"),
@@ -195,11 +216,11 @@ impl Transfer {
         let move_item = self.operation == Operation::Move;
         let replace = matches!(self.collision, Collision::Replace(_));
         if move_item && !replace && to.device() == before.device {
-            from.verify()?;
-            to.verify()?;
-            before.verify(&source)?;
-            control.check()?;
-            match publish_new(&source, &requested, self.collision, control) {
+            match publish_new(&source, &requested, self.collision, control, || {
+                from.verify()?;
+                to.verify()?;
+                before.verify(&source)
+            }) {
                 Ok(path) => {
                     let public = to.public(&path)?;
                     let published = Stamp::read(&path)
@@ -211,6 +232,7 @@ impl Transfer {
                         .map_err(|e| partial(&public, None, e))?;
                     to.verify()
                         .and_then(|_| from.verify())
+                        .and_then(|_| published.verify(&path))
                         .map_err(|e| partial(&public, None, e))?;
                     return Ok(Outcome::Done(Box::new(Receipt {
                         path: public,
@@ -241,11 +263,17 @@ impl Transfer {
         manifest.check_source(&source, control)?;
         stage.sync()?;
         manifest.check_stage(&payload, control)?;
-        stage.verify()?;
-        to.verify()?;
-        from.verify()?;
-        control.check()?;
+        let staged = manifest.staged_root()?;
+        let ready = || {
+            stage.verify()?;
+            to.verify()?;
+            from.verify()?;
+            before.verify(&source)?;
+            staged.verify(&payload)
+        };
         let (path, backup) = if let Collision::Replace(confirmed) = self.collision {
+            ready()?;
+            control.check()?;
             let old = exchange_confirmed(
                 &mut stage,
                 &payload,
@@ -255,7 +283,7 @@ impl Transfer {
             )?;
             (requested.clone(), Some(old))
         } else {
-            match publish_new(&payload, &requested, self.collision, control) {
+            match publish_new(&payload, &requested, self.collision, control, ready) {
                 Ok(path) => {
                     stage.published();
                     (path, None)
@@ -266,32 +294,73 @@ impl Transfer {
                 Err(e) => return Err(e),
             }
         };
+        // Release the empty stage before syncing the destination and before
+        // the longer readback and retirement passes. A replacement keeps the
+        // old target, so retain its handle for the final check and for errors.
+        let retained = if backup.is_some() {
+            Some(stage)
+        } else {
+            drop(stage);
+            None
+        };
         let public = to.public(&path)?;
-        to.sync().map_err(|e| partial(&public, backup.clone(), e))?;
+        let backup_location = || {
+            retained
+                .as_ref()
+                .map(|dir| dir.recovery_path().with_file_name("previous"))
+        };
+        let observed = Stamp::read(&path)
+            .ok()
+            .filter(|s| staged.same_after_rename(*s))
+            .ok_or_else(|| partial(&public, backup_location(), Failure::Changed))?;
+        let report = |err| describe_location(err, &to, observed);
+        let incomplete = |err| report(partial(&public, backup_location(), err));
+        let verify_backup = || {
+            if let (Some(dir), Collision::Replace(old)) = (&retained, self.collision) {
+                dir.verify()?;
+                let previous = dir.payload().with_file_name("previous");
+                if !Stamp::read(previous).is_ok_and(|s| old.same_after_rename(s)) {
+                    return Err(Failure::Changed);
+                }
+            }
+            Ok(())
+        };
+        to.sync().map_err(|e| incomplete(Failure::Io(e)))?;
         to.verify()
             .and_then(|_| from.verify())
-            .map_err(|e| partial(&public, backup.clone(), e))?;
+            .and_then(|_| verify_backup())
+            .and_then(|_| observed.verify(&path))
+            .map_err(incomplete)?;
         let published = if move_item {
             let stamp = manifest
                 .retire(&source, &path, &from, &to, control)
-                .map_err(|err| interrupted_move(&public, backup.clone(), err))?;
-            from.sync()
-                .map_err(|e| partial(&public, backup.clone(), e))?;
+                .map_err(|err| report(interrupted_move(&public, backup_location(), err)))?;
+            from.sync().map_err(|e| incomplete(Failure::Io(e)))?;
             stamp
         } else {
             manifest
                 .check_published(&path, control)
-                .map_err(|err| interrupted_copy(&public, backup.clone(), err))?
+                .map_err(|err| report(interrupted_copy(&public, backup_location(), err)))?
         };
+        let bytes = manifest.bytes;
+        let digest = manifest.root_digest();
+        let generations = Some(Arc::new(manifest.into_generations()));
+        // Verification, source retirement and journal conversion can all take
+        // time. Do not acknowledge a path that now names a different object.
+        from.verify()
+            .and_then(|_| to.verify())
+            .and_then(|_| verify_backup())
+            .and_then(|_| published.verify(&path))
+            .map_err(incomplete)?;
         Ok(Outcome::Done(Box::new(Receipt {
             path: public,
             published,
             published_in: to.id(),
-            bytes: manifest.bytes,
+            bytes,
             source_removed: move_item,
             backup,
-            digest: manifest.root_digest(),
-            generations: Some(Arc::new(manifest.into_generations())),
+            digest,
+            generations,
         })))
     }
 }
@@ -308,10 +377,15 @@ fn publish_new(
     requested: &Path,
     policy: Collision,
     control: &Control,
+    mut verify: impl FnMut() -> Result<(), Failure>,
 ) -> Result<PathBuf, Failure> {
     for attempt in 0..=100_000 {
         control.check()?;
         let candidate = unique_candidate(requested, attempt)?;
+        // Keep-both can encounter many occupied names. Revalidate the
+        // original entry on each attempt, not just when entering the loop.
+        verify()?;
+        control.check()?;
         match exclusive_rename(source, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -367,6 +441,76 @@ fn exchange_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recovery_message_follows_the_pinned_directory_but_never_a_different_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("selected");
+        let moved = tmp.path().join("renamed\nfolder");
+        let public = folder.join("report");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&public, "original").unwrap();
+        let parent = Parent::open(&folder, None).unwrap();
+        let stamp = Stamp::read(&public).unwrap();
+        let message = || {
+            let error = partial(&public, None, Failure::Changed);
+            let Failure::Published {
+                destination,
+                reason,
+                ..
+            } = describe_location(error, &parent, stamp)
+            else {
+                panic!()
+            };
+            assert_eq!(destination, public);
+            reason
+        };
+        assert_eq!(message(), Failure::Changed.to_string());
+        fs::rename(&folder, &moved).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&public, "substitute").unwrap();
+        let text = message();
+        assert!(text.contains(r"renamed\nfolder/report"));
+        assert!(!text.contains("renamed\nfolder/report"));
+        fs::rename(moved.join("report"), moved.join("kept")).unwrap();
+        fs::write(moved.join("report"), "another").unwrap();
+        assert!(message().contains("无法确认目标现址"));
+        assert!(!message().contains("renamed"));
+        assert_eq!(fs::read(&public).unwrap(), b"substitute");
+        assert_eq!(fs::read(moved.join("kept")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn retries_revalidate_the_source_before_trying_a_different_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("occupied");
+        let saved = tmp.path().join("saved");
+        fs::write(&source, "original").unwrap();
+        fs::write(&target, "existing").unwrap();
+        let original = Stamp::read(&source).unwrap();
+        let mut attempt = 0;
+        let result = publish_new(
+            &source,
+            &target,
+            Collision::KeepBoth,
+            &Control::default(),
+            || {
+                attempt += 1;
+                if attempt == 2 {
+                    fs::rename(&source, &saved).unwrap();
+                    fs::write(&source, "later").unwrap();
+                }
+                original.verify(&source)
+            },
+        );
+        assert_eq!(attempt, 2);
+        assert!(matches!(result, Err(Failure::Changed)));
+        assert_eq!(fs::read(&saved).unwrap(), b"original");
+        assert_eq!(fs::read(&source).unwrap(), b"later");
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        assert!(!unique_candidate(&target, 1).unwrap().exists());
+    }
 
     #[test]
     fn cancellation_after_publication_does_not_claim_the_target_is_absent() {
