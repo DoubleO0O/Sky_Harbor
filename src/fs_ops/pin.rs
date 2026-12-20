@@ -131,6 +131,28 @@ impl EntryId {
         })
     }
 
+    /// Inspect the inode without opening a device, FIFO or replacement for
+    /// data. Only the verified regular inode can become a readable descriptor.
+    pub(crate) fn open_regular(self, path: &Path) -> io::Result<File> {
+        self.inspect(path, |pinned| {
+            let node = File::from(openat(
+                CWD,
+                pinned,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let metadata = node.metadata()?;
+            if !metadata.is_file() || Stamp::from_metadata(&metadata) != self.stamp {
+                return Err(io::Error::other(Failure::Changed));
+            }
+            let file = File::open(descriptor(&node))?;
+            if Stamp::from_metadata(&file.metadata()?) != self.stamp {
+                return Err(io::Error::other(Failure::Changed));
+            }
+            Ok(file)
+        })
+    }
+
     pub fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
         self.inspect(path, |p| {
             let metadata = fs::symlink_metadata(p)?;

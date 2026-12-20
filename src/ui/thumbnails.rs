@@ -8,7 +8,7 @@ use gtk::{
 };
 use sky_harbor::{
     catalog::scan::Item,
-    fs_ops::{Control, Stamp},
+    fs_ops::{Control, EntryId},
     preview::{self, Preview, raster::Frame},
 };
 use std::{
@@ -24,7 +24,7 @@ const MAX_CACHE: usize = 128; // <= 8 MiB of decoded RGBA, plus object overhead
 const MAX_WATCHED: usize = 2048;
 
 #[derive(Clone, Eq, PartialEq)]
-struct Key(PathBuf, Stamp);
+struct Key(PathBuf, EntryId);
 
 struct Slot {
     key: Key,
@@ -141,7 +141,7 @@ impl Desktop {
         if item.stamp.length > 32 * 1024 * 1024 || !preview::thumbnail_candidate(&item.path) {
             return;
         }
-        let key = Key(item.path.clone(), item.stamp);
+        let key = Key(item.path.clone(), item.id());
         {
             let mut pool = self.thumbnails.borrow_mut();
             if let Some(cached) = pool.cached(&key) {
@@ -221,7 +221,9 @@ impl Desktop {
                     else {
                         return None;
                     };
-                    Frame::decode(&png, EDGE).ok()
+                    let frame = Frame::decode(&png, EDGE).ok()?;
+                    source.1.verify(&source.0).ok()?;
+                    Some(frame)
                 },
                 move |d, result| {
                     d.thumbnails
@@ -240,11 +242,31 @@ impl Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn a_hard_link_in_a_replacement_parent_cannot_hit_the_thumbnail_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("images");
+        let other = dir.path().join("other");
+        let path = parent.join("picture.png");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(&path, "bad image").unwrap();
+        std::fs::hard_link(&path, other.join("picture.png")).unwrap();
+        let old = EntryId::read(&path).unwrap();
+        let mut pool = Pool::default();
+        pool.finish(Key(path.clone(), old), None, false);
+        std::fs::rename(&parent, dir.path().join("saved")).unwrap();
+        std::fs::rename(other, parent).unwrap();
+        let new = EntryId::read(&path).unwrap();
+        assert_eq!(old.stamp, new.stamp);
+        assert!(pool.cached(&Key(path, new)).is_none());
+    }
+
+    #[test]
     fn negative_cache_is_bounded_and_a_new_generation_is_not_a_hit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("photo");
         std::fs::write(&path, "bad").unwrap();
-        let old = Stamp::read(&path).unwrap();
+        let old = EntryId::read(&path).unwrap();
         let mut pool = Pool::default();
         for i in 0..MAX_CACHE + 10 {
             pool.finish(Key(dir.path().join(i.to_string()), old), None, false);
@@ -255,7 +277,7 @@ mod tests {
         pool.finish(item.clone(), None, false);
         assert!(pool.cached(&item).is_some());
         std::fs::write(&path, "changed").unwrap();
-        let current = Key(path.clone(), Stamp::read(&path).unwrap());
+        let current = Key(path.clone(), EntryId::read(&path).unwrap());
         assert!(pool.cached(&current).is_none());
         pool.finish(current.clone(), None, true);
         assert!(pool.cached(&current).is_none());

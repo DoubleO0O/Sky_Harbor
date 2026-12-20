@@ -2,19 +2,13 @@
 //! Only a checked RGBA buffer or plain UTF-8 text reaches a GTK widget.
 use super::{Desktop, Id, widgets::*};
 use gtk::{gdk, glib, prelude::*};
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags as W};
 use sky_harbor::{
     catalog::scan::{Item, Kind},
     fs_ops::Control,
     navigation::Place,
-    preview::{self, Error, Preview, raster::Frame},
+    preview::{self, Error, Preview, Watch, raster::Frame},
 };
-use std::{
-    cell::RefCell,
-    os::fd::{AsRawFd, OwnedFd},
-    path::Path,
-    rc::Rc,
-};
+use std::{cell::RefCell, os::fd::AsRawFd, rc::Rc};
 
 const PIXELS: u32 = 1440;
 enum Page {
@@ -33,22 +27,13 @@ pub(super) fn texture(frame: Frame) -> gdk::Texture {
     .upcast()
 }
 
-fn watch(path: &Path) -> rustix::io::Result<OwnedFd> {
-    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-    inotify::add_watch(
-        &fd,
-        path,
-        W::MODIFY | W::ATTRIB | W::MOVE_SELF | W::DELETE_SELF | W::CLOSE_WRITE | W::DONT_FOLLOW,
-    )?;
-    Ok(fd)
-}
-
 pub(super) struct Viewer {
     window: Option<gtk::Window>,
     pub place: Place,
     content: gtk::Box,
     status: gtk::Label,
     work: Control,
+    placement: Option<Control>,
     watch: RefCell<Option<glib::SourceId>>,
 }
 impl Drop for Viewer {
@@ -66,6 +51,9 @@ impl Viewer {
     }
     fn cancel(&self) {
         self.work.cancel();
+        if let Some(request) = &self.placement {
+            request.cancel();
+        }
         if let Some(source) = self.watch.take() {
             source.remove()
         }
@@ -85,7 +73,7 @@ impl Viewer {
             &error.to_string(),
         ));
     }
-    fn observe(self: &Rc<Self>, fd: OwnedFd) {
+    fn observe(self: &Rc<Self>, fd: Watch) {
         let weak = Rc::downgrade(self);
         let source = glib::source::unix_fd_add_local(
             fd.as_raw_fd(),
@@ -256,6 +244,7 @@ impl Desktop {
             status,
             place,
             work: Control::default(),
+            placement: plan.as_ref().map(super::mirror::PreparedPreview::control),
             watch: RefCell::default(),
         });
         let weak = Rc::downgrade(&ui);
@@ -301,16 +290,16 @@ impl Desktop {
         }
         let task = view.work.clone();
         let weak = Rc::downgrade(&view);
-        let path = item.path.clone();
-        let stamp = item.stamp;
+        let (path, entry) = item.into_entry();
         self.worker(
             move || {
-                let fd = watch(&path).ok();
-                let page = match preview::load(&path, stamp, PIXELS, &task)? {
+                let (preview, fd) = preview::load_watched(&path, entry, PIXELS, &task)?;
+                let page = match preview {
                     Preview::Text(s) => Page::Text(s),
                     Preview::Image(data) => Page::Picture(Frame::decode(&data, PIXELS)?, false),
                     Preview::Pdf(data) => Page::Picture(Frame::decode(&data, PIXELS)?, true),
                 };
+                entry.verify(&path).map_err(|_| Error::Changed)?;
                 Ok::<_, Error>((page, fd))
             },
             move |d, result| {
@@ -325,7 +314,11 @@ impl Desktop {
                 match result {
                     Err(e) => viewer.failed(&e),
                     Ok((page, fd)) => {
-                        viewer.display(page, fd.is_some());
+                        if fd.as_ref().is_some_and(Watch::changed) {
+                            viewer.invalidated();
+                            return;
+                        }
+                        viewer.display(page, fd.as_ref().is_some_and(Watch::complete));
                         if let Some(fd) = fd {
                             viewer.observe(fd)
                         }

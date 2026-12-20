@@ -363,13 +363,27 @@ pub(super) struct PreparedPreview {
     cancel: Rc<Control>,
 }
 
+impl PreparedPreview {
+    pub(super) fn control(&self) -> Control {
+        self.cancel.as_ref().clone()
+    }
+}
+
 impl Desktop {
     pub(super) fn preview_other(&self, id: Id) {
         let Some(ui) = self.ui(id) else { return };
         let Some(file) = self.preview_file(id) else {
             return;
         };
-        let original = self.target(id);
+        let Some(original) = self.target(id) else {
+            return;
+        };
+        let Some(pane) = self.pane_ui(id, original.pane) else {
+            return;
+        };
+        let generation = pane.serial.get();
+        let selection = pane.selection_revision.get();
+        let panel = Rc::downgrade(&pane);
         let binding = ui.binding.clone();
         let cancel = binding.replace(&binding.preview);
         let client = self.mirror.client();
@@ -386,13 +400,21 @@ impl Desktop {
             }
             .await;
             let Some(d) = weak.upgrade() else { return };
-            if cancel.is_cancelled() || original != d.target(id) {
+            let Some(pane) = panel.upgrade() else { return };
+            if cancel.is_cancelled()
+                || d.target(id) != Some(original)
+                || !d
+                    .pane_ui(id, original.pane)
+                    .is_some_and(|p| Rc::ptr_eq(&pane, &p))
+                || generation != pane.serial.get()
+                || selection != pane.selection_revision.get()
+            {
                 return;
             }
             let selected = d.selected(id);
             if selected.len() != 1
                 || selected[0].item.path != file.path
-                || selected[0].item.stamp != file.stamp
+                || selected[0].item.id() != file.id()
             {
                 return;
             }

@@ -2,19 +2,21 @@
 //! Helpers receive a private input copy, never the original file or a shell.
 #[cfg(feature = "desktop")]
 pub mod raster;
+mod watch;
 use crate::{
-    fs_ops::{Control, Failure, Stamp},
+    fs_ops::{Control, EntryId, Failure, Stamp},
     process,
 };
 use rustix::fs::OFlags;
 use std::{
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::Path,
     process::Command,
     time::Duration,
 };
+pub use watch::Watch;
 const SOURCE_LIMIT: u64 = 32 * 1024 * 1024;
 const TEXT_LIMIT: u64 = 256 * 1024;
 const RENDER_LIMIT: u64 = 16 * 1024 * 1024;
@@ -67,28 +69,57 @@ pub fn thumbnail_candidate(path: &Path) -> bool {
     )
 }
 
+/// Load a thumbnail from the original row. The cache keys must include the
+/// same parent and generation used here.
 pub fn load(
     path: &Path,
-    expected: Stamp,
+    expected: EntryId,
     pixels: u32,
     control: &Control,
 ) -> Result<Preview, Error> {
+    read_entry(path, expected, pixels, control, false).map(|(page, _)| page)
+}
+
+/// Load a full preview while retaining a notification source, when supported.
+pub fn load_watched(
+    path: &Path,
+    expected: EntryId,
+    pixels: u32,
+    control: &Control,
+) -> Result<(Preview, Option<Watch>), Error> {
+    read_entry(path, expected, pixels, control, true)
+}
+
+fn read_entry(
+    path: &Path,
+    expected: EntryId,
+    pixels: u32,
+    control: &Control,
+    monitor: bool,
+) -> Result<(Preview, Option<Watch>), Error> {
     check(control)?;
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() {
-        return Err(Error::Unsupported);
-    }
-    if meta.len() > SOURCE_LIMIT {
+    let length = expected
+        .stamp
+        .regular_file_size()
+        .ok_or(Error::Unsupported)?;
+    if length > SOURCE_LIMIT {
         return Err(Error::TooLarge);
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
-        .open(path)?;
-    if Stamp::from_metadata(&file.metadata()?) != expected {
-        return Err(Error::Changed);
-    }
-    let mut data = Vec::with_capacity(meta.len().min(1 << 20) as usize);
+    let mut file = expected.open_regular(path).map_err(|error| {
+        if error.get_ref().is_some_and(|e| e.is::<Failure>()) {
+            Error::Changed
+        } else {
+            Error::Read(error)
+        }
+    })?;
+    let watch = if monitor {
+        let watch = Watch::new(path, &file);
+        expected.verify(path).map_err(|_| Error::Changed)?;
+        watch
+    } else {
+        None
+    };
+    let mut data = Vec::with_capacity(length.min(1 << 20) as usize);
     let mut block = [0u8; 32 * 1024];
     loop {
         check(control)?;
@@ -104,9 +135,12 @@ pub fn load(
             return Err(Error::TooLarge);
         }
     }
-    if data.len() as u64 != expected.length || Stamp::from_metadata(&file.metadata()?) != expected {
+    if data.len() as u64 != length || Stamp::from_metadata(&file.metadata()?) != expected.stamp {
         return Err(Error::Changed);
     }
+    // The decoder operates only on private bytes. Do not keep removable
+    // storage busy during rendering.
+    drop(file);
     let pdf = data.starts_with(b"%PDF-");
     let result = if pdf || picture(&data) {
         let rendered = render(&data, pdf, pixels.clamp(32, 1600), control)?;
@@ -123,10 +157,11 @@ pub fn load(
         Preview::Text(value)
     };
     check(control)?;
-    if Stamp::read(path).ok() != Some(expected) {
+    expected.verify(path).map_err(|_| Error::Changed)?;
+    if watch.as_ref().is_some_and(Watch::changed) {
         return Err(Error::Changed);
     }
-    Ok(result)
+    Ok((result, watch))
 }
 
 fn file_uri(path: &Path) -> String {
