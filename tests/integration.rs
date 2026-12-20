@@ -405,6 +405,62 @@ fn wrong_request_oversized_length_and_session_change_are_rejected() {
 }
 
 #[test]
+fn in_memory_workspace_keeps_only_the_state_that_survives_a_restart() {
+    use sky_harbor::{
+        fs_ops::EntryId,
+        navigation::{Selected, View},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let mut browser = Browser::default();
+    let current = browser.new_window(Place::Home);
+    let here = Place::folder(dir.path());
+    let tab = browser.tab_mut(current).unwrap();
+    tab.visit(here.clone());
+    tab.view = View::Icons;
+    tab.show_hidden = true;
+    tab.query = "temporary".into();
+    let selected = dir.path().join("selected.txt");
+    fs::write(&selected, b"sample").unwrap();
+    let identity = EntryId::read(&selected).unwrap();
+    tab.selected.insert(selected, Selected::File(identity));
+    let closed = browser.new_tab(current.window, Place::Trash).unwrap();
+    assert!(
+        browser
+            .window_mut(current.window)
+            .unwrap()
+            .pane_mut()
+            .close(closed.tab)
+    );
+
+    let mut snapshot = Snapshot::capture(&browser).unwrap();
+    let path = dir.path().join("workspace.json");
+    snapshot.persist(&path).unwrap();
+    let mut from_disk = Snapshot::load(&path).unwrap().unwrap();
+    assert_eq!(snapshot.id, from_disk.id);
+    for b in [&mut snapshot.browser, &mut from_disk.browser] {
+        assert_eq!(
+            serde_json::to_vec(&*b).unwrap(),
+            serde_json::to_vec(&browser).unwrap()
+        );
+        let pane = b.window_mut(current.window).unwrap().pane_mut();
+        let saved = pane.tab();
+        assert_eq!(saved.place, here);
+        assert_eq!(saved.view, View::Icons);
+        assert!(saved.show_hidden);
+        assert!(saved.selected.is_empty());
+        assert!(saved.query.is_empty());
+        assert!(!saved.can_back());
+        assert!(!pane.reopen());
+    }
+    let live = browser.window_mut(current.window).unwrap().pane_mut();
+    assert_eq!(live.tab().selected.len(), 1);
+    assert_eq!(live.tab().query, "temporary");
+    assert!(live.tab().can_back());
+    assert!(live.reopen());
+}
+
+#[test]
 fn restore_checks_all_keys_before_loading_and_never_resurrects_closed_or_offline_cards() {
     let mut b = Browser::default();
     let a = b.new_window(Place::folder("/materials")).window;
@@ -570,7 +626,7 @@ fn retiring_a_saved_card_never_reopens_it_or_applies_to_a_new_snapshot() {
     let third = b.new_window(Place::Home).window;
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("workspace.json");
-    let snapshot = Snapshot::capture(b.clone()).unwrap();
+    let snapshot = Snapshot::capture(&b).unwrap();
     snapshot.persist(&path).unwrap();
     thread::scope(|scope| {
         for card in [a, b_id] {

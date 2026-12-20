@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
@@ -23,7 +24,10 @@ pub struct Snapshot {
     retired: BTreeSet<u64>,
 }
 impl Snapshot {
-    pub fn capture(browser: Browser) -> Result<Self, Error> {
+    /// Keep the live snapshot equivalent to a reload. Selections, search text
+    /// and history belong to live tabs and can be much larger than the layout.
+    pub fn capture(browser: impl Borrow<Browser>) -> Result<Self, Error> {
+        let browser = browser.borrow();
         browser.validate().map_err(|_| Error::Protocol)?;
         if browser.windows.is_empty() {
             return Err(Error::Protocol);
@@ -31,7 +35,7 @@ impl Snapshot {
         Ok(Self {
             version: 1,
             id: Id::random()?,
-            browser,
+            browser: browser.session_snapshot(),
             retired: BTreeSet::new(),
         })
     }

@@ -233,7 +233,7 @@ impl Desktop {
             self.alert_active("还有未加载的卡，已保留上次工作台。请先继续恢复");
             return;
         }
-        let Ok(saved) = Snapshot::capture(self.browser.borrow().clone()) else {
+        let Ok(saved) = Snapshot::capture(&*self.browser.borrow()) else {
             self.alert_active("当前窗口状态无法保存");
             return;
         };
