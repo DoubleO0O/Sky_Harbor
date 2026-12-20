@@ -334,6 +334,39 @@ fn factory(
     });
     factory
 }
+fn row_order(a: &FileRow, b: &FileRow) -> std::cmp::Ordering {
+    (a.item.kind != Kind::Directory, &a.order, &a.item.path).cmp(&(
+        b.item.kind != Kind::Directory,
+        &b.order,
+        &b.item.path,
+    ))
+}
+
+// The scanner orders a bounded prefix. Verify actual rows as they arrive:
+// a slow directory can exceed the time budget, or an entry can change type.
+fn appends_in_order(store: &gio::ListStore, rows: &[FileRow]) -> bool {
+    let Some(first) = rows.first() else {
+        return true;
+    };
+    if let Some(last) = store.n_items().checked_sub(1)
+        && store
+            .item(last)
+            .and_downcast::<BoxedAnyObject>()
+            .is_none_or(|obj| row_order(&obj.borrow(), first).is_gt())
+    {
+        return false;
+    }
+    rows.is_sorted_by(|a, b| !row_order(a, b).is_gt())
+}
+
+fn append_rows(store: &gio::ListStore, sorted: &gtk::SortListModel, rows: Vec<FileRow>) {
+    if sorted.sorter().is_none() && !appends_in_order(store, &rows) {
+        sorted.set_sorter(Some(&sort()));
+    }
+    let batch: Vec<_> = rows.into_iter().map(BoxedAnyObject::new).collect();
+    store.extend_from_slice(&batch);
+}
+
 fn sort() -> gtk::CustomSorter {
     gtk::CustomSorter::new(|left, right| {
         let a = left
@@ -344,9 +377,7 @@ fn sort() -> gtk::CustomSorter {
             .downcast_ref::<BoxedAnyObject>()
             .unwrap()
             .borrow::<FileRow>();
-        (a.item.kind != Kind::Directory, &a.order, &a.item.path)
-            .cmp(&(b.item.kind != Kind::Directory, &b.order, &b.item.path))
-            .into()
+        row_order(&a, &b).into()
     })
 }
 // A one-column grid still wraps horizontally. Follow vertical list semantics
@@ -434,8 +465,9 @@ impl Desktop {
         let compact = ui.root.has_css_class("compact");
         let tiles = tab.view == View::Icons;
         let store = gio::ListStore::new::<BoxedAnyObject>();
-        let sorted = gtk::SortListModel::new(Some(store.clone()), Some(sort()));
-        let selection = gtk::MultiSelection::new(Some(sorted));
+        // Only regular directory lists can use the order checked in append_rows.
+        let sorted = gtk::SortListModel::new(Some(store.clone()), (original || tiles).then(sort));
+        let selection = gtk::MultiSelection::new(Some(sorted.clone()));
         // List widgets can be reused for different files. Invalidate a pending
         // pane hit on every mutation, including changes from the live watcher.
         let pending = ui.pending_row.clone();
@@ -599,9 +631,8 @@ impl Desktop {
                         watch = fd;
                     }
                     Ok(ResultPart::Items(rows)) => {
-                        let batch: Vec<_> = rows.into_iter().map(BoxedAnyObject::new).collect();
                         binding.set(true);
-                        store.extend_from_slice(&batch);
+                        append_rows(&store, &sorted, rows);
                         binding.set(false);
                         if !started {
                             started = true;
@@ -680,6 +711,7 @@ impl Desktop {
                                 place: place.clone(),
                                 hidden,
                                 store: store.clone(),
+                                sorted: sorted.clone(),
                                 area: area.clone(),
                                 skipped,
                             }
@@ -797,6 +829,81 @@ impl Desktop {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
+
+    fn row(root: &Path, name: &[u8], directory: bool) -> FileRow {
+        let path = root.join(OsStr::from_bytes(name));
+        if directory {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"test").unwrap();
+        }
+        let item = Item::read(path, &Catalog::default().lookup()).unwrap();
+        FileRow::new(item, None)
+    }
+
+    #[test]
+    fn streamed_rows_check_the_boundary_and_the_whole_incoming_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = row(root.path(), b"zz", true);
+        let upper = row(root.path(), b"A", false);
+        let lower = row(root.path(), b"a", false);
+        let last = row(root.path(), b"b\xff", false);
+        let store = gio::ListStore::new::<BoxedAnyObject>();
+        assert!(appends_in_order(&store, &[]));
+        assert!(appends_in_order(
+            &store,
+            &[dir.clone(), upper.clone(), lower.clone(), last.clone()]
+        ));
+        assert!(!appends_in_order(&store, &[lower.clone(), upper.clone()]));
+        assert!(!appends_in_order(
+            &store,
+            &[upper.clone(), last.clone(), lower.clone()]
+        ));
+        store.append(&BoxedAnyObject::new(upper));
+        assert!(appends_in_order(&store, &[lower, last]));
+        assert!(!appends_in_order(&store, &[dir]));
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated graphical GTK session"]
+    fn late_sorting_preserves_selected_objects_when_new_entries_sort_first() {
+        gtk::init().expect("test requires a graphical session");
+        let root = tempfile::tempdir().unwrap();
+        let store = gio::ListStore::new::<BoxedAnyObject>();
+        let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::CustomSorter>);
+        let selection = gtk::MultiSelection::new(Some(sorted.clone()));
+        let append = |batch| append_rows(&store, &sorted, batch);
+        let file = |name: &[u8]| row(root.path(), name, false);
+        append(vec![file(b"b")]);
+        append(vec![file(b"c"), file(b"d\xfe")]);
+        assert!(sorted.sorter().is_none());
+        assert!(selection.select_item(0, false));
+        assert!(selection.select_item(2, false));
+        let before = selected_entries(&selection);
+        let files = || {
+            (0..selection.n_items())
+                .map(|i| item_at(&selection, i).unwrap().item.path)
+                .collect::<Vec<_>>()
+        };
+        append(vec![row(root.path(), b"z", true), file(b"a")]);
+        assert!(sorted.sorter().is_some());
+        assert_eq!(selection.selection().size(), 2);
+        assert_eq!(selected_entries(&selection), before);
+        append(vec![file(b"f"), file(b"A")]);
+        let expected = [b"z".as_slice(), b"A", b"a", b"b", b"c", b"d\xfe", b"f"];
+        assert_eq!(
+            files(),
+            expected.map(|n| root.path().join(OsStr::from_bytes(n)))
+        );
+        assert!(selection.is_selected(3) && selection.is_selected(5));
+        assert_eq!(selected_entries(&selection), before);
     }
 }
 

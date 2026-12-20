@@ -162,6 +162,7 @@ pub(super) struct Live {
     pub place: Place,
     pub hidden: bool,
     pub store: gio::ListStore,
+    pub sorted: gtk::SortListModel,
     pub area: gtk::Box,
     pub skipped: usize,
 }
@@ -281,6 +282,10 @@ impl Live {
         let Some(selection) = p.selection.borrow().clone() else {
             return;
         };
+        // A replacement or append can break the initial scan order.
+        if self.sorted.sorter().is_none() && changes.values().any(Option::is_some) {
+            self.sorted.set_sorter(Some(&super::sort()));
+        }
         let old_len = self.store.n_items();
         let chosen = selection.selection().copy();
         let cursor = p.view.borrow().clone().filter(|view| {
