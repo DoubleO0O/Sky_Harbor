@@ -414,7 +414,7 @@ impl Desktop {
             .into_iter()
             .filter_map(|r| r.trash.map(Job::Restore))
             .collect();
-        self.submit(t, "恢复", jobs)
+        self.submit(t, "恢复", jobs);
     }
     fn across(&self, id: Id, op: Operation) {
         let Some(t) = self.target(id) else { return };
@@ -422,7 +422,7 @@ impl Desktop {
             self.alert(id, "请先在另一栏打开目标目录");
             return;
         };
-        self.send_files(self.require_selection(id), dest, op, false)
+        self.send_files(self.require_selection(id), dest, op, false);
     }
     pub(super) fn send_files(
         &self,
@@ -430,14 +430,14 @@ impl Desktop {
         dest: Folder,
         op: Operation,
         copy_labels: bool,
-    ) {
+    ) -> bool {
         if rows.iter().any(|r| r.trash.is_some()) {
             self.alert(dest.target.window, "请从回收站恢复，不能直接转移回收站内容");
-            return;
+            return false;
         }
         let jobs = rows
             .into_iter()
-            .filter_map(|r| {
+            .map(|r| {
                 let name = r.item.path.file_name()?;
                 let dst = fs_ops::child(&dest.path, name).ok()?;
                 let task = Transfer::new(r.item.path, dst, op)
@@ -446,7 +446,11 @@ impl Desktop {
                     .expect_destination(dest.id);
                 Some(Job::Transfer { task, copy_labels })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>();
+        let Some(jobs) = jobs else {
+            self.alert(dest.target.window, "无法确定全部目标名称，未开始传输");
+            return false;
+        };
         self.submit(
             dest.target,
             if op == Operation::Copy {

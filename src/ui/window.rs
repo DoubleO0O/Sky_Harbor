@@ -46,6 +46,24 @@ impl MenuEdit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    General,
+    Clipboard,
+    WindowBusy,
+    QueueBusy,
+}
+
+impl Notice {
+    fn queue_blocker_expired(self, queue: &super::activity::Queue, id: Id) -> bool {
+        match self {
+            Self::WindowBusy => !queue.uses(id),
+            Self::QueueBusy => !queue.busy(),
+            Self::General | Self::Clipboard => false,
+        }
+    }
+}
+
 pub(super) struct WindowUi {
     pub win: gtk::ApplicationWindow,
     pub panels: super::panels::Panels,
@@ -71,7 +89,7 @@ pub(super) struct WindowUi {
     split: gtk::Button,
     serial: Cell<u64>,
     navigation: Cell<u64>,
-    clipboard_hint: Cell<bool>,
+    notice_kind: Cell<Notice>,
 }
 // One outstanding navigation per window. A closed tab can be reopened
 // with the same Target and Place, but an old reply must stay obsolete.
@@ -368,7 +386,7 @@ impl Desktop {
             split,
             serial: Cell::new(0),
             navigation: Cell::new(0),
-            clipboard_hint: Cell::new(false),
+            notice_kind: Cell::new(Notice::General),
         });
         let weak = Rc::downgrade(&ui);
         ui.win.connect_realize(move |w| {
@@ -551,7 +569,7 @@ impl Desktop {
             return;
         }
         if self.queue.borrow().busy() {
-            self.alert_active("文件任务进行中，请先完成或取消再退出");
+            self.alert_busy_queue("文件任务进行中，请先完成或取消再退出");
             return;
         }
         let state = self.browser.borrow().session_snapshot();
@@ -571,7 +589,7 @@ impl Desktop {
             return false;
         }
         if self.queue.borrow().uses(id) {
-            self.alert(id, "文件任务进行中，请先完成或取消再关闭窗口");
+            self.alert_busy_window(id, "文件任务进行中，请先完成或取消再关闭窗口");
             return false;
         }
         true
@@ -626,21 +644,47 @@ impl Desktop {
         self.save(snapshot);
     }
     pub(super) fn alert(&self, id: Id, text: &str) {
-        self.show_notice(id, text, false);
+        self.show_notice(id, text, Notice::General);
     }
-    pub(super) fn clipboard_hint(&self, id: Id, text: &str) {
-        self.show_notice(id, text, true);
+    pub(super) fn alert_busy_window(&self, id: Id, text: &str) {
+        self.show_notice(id, text, Notice::WindowBusy);
     }
-    pub(super) fn dismiss_clipboard_hints(&self) {
-        for ui in self.windows.borrow().values() {
-            if ui.clipboard_hint.replace(false) {
+    pub(super) fn alert_busy_queue(&self, text: &str) {
+        if let Some(id) = self.browser.borrow().active {
+            self.show_notice(id, text, Notice::QueueBusy);
+        }
+    }
+    pub(super) fn dismiss_finished_blockers(&self) {
+        let finished: Vec<_> = {
+            let queue = self.queue.borrow();
+            self.windows
+                .borrow()
+                .iter()
+                .filter(|(id, ui)| ui.notice_kind.get().queue_blocker_expired(&queue, **id))
+                .map(|(_, ui)| (ui.clone(), ui.serial.get()))
+                .collect()
+        };
+        for (ui, serial) in finished {
+            if ui.serial.get() == serial {
+                ui.notice_kind.set(Notice::General);
                 ui.notice.set_visible(false);
             }
         }
     }
-    fn show_notice(&self, id: Id, text: &str, clipboard_hint: bool) {
+    pub(super) fn clipboard_hint(&self, id: Id, text: &str) {
+        self.show_notice(id, text, Notice::Clipboard);
+    }
+    pub(super) fn dismiss_clipboard_hints(&self) {
+        for ui in self.windows.borrow().values() {
+            if ui.notice_kind.get() == Notice::Clipboard {
+                ui.notice_kind.set(Notice::General);
+                ui.notice.set_visible(false);
+            }
+        }
+    }
+    fn show_notice(&self, id: Id, text: &str, kind: Notice) {
         let Some(ui) = self.ui(id) else { return };
-        ui.clipboard_hint.set(clipboard_hint);
+        ui.notice_kind.set(kind);
         ui.notice.set_text(text);
         ui.notice.set_tooltip_text(Some(text));
         ui.notice.set_visible(true);
@@ -651,6 +695,7 @@ impl Desktop {
             if let Some(ui) = weak.upgrade()
                 && ui.serial.get() == seq
             {
+                ui.notice_kind.set(Notice::General);
                 ui.notice.set_visible(false)
             }
         });
@@ -905,6 +950,15 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_the_queue_never_dismisses_a_newer_notice() {
+        let queue = super::super::activity::Queue::default();
+        assert!(Notice::WindowBusy.queue_blocker_expired(&queue, 1));
+        assert!(Notice::QueueBusy.queue_blocker_expired(&queue, 1));
+        assert!(!Notice::General.queue_blocker_expired(&queue, 1));
+        assert!(!Notice::Clipboard.queue_blocker_expired(&queue, 1));
+    }
 
     #[test]
     #[ignore = "requires a dedicated graphical GTK session"]

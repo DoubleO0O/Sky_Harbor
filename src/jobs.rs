@@ -33,7 +33,8 @@ pub enum Job {
     Restore(Entry),
 }
 impl Job {
-    fn origin(&self) -> PathBuf {
+    /// The submitted path, even when the job never reached a worker.
+    pub fn origin(&self) -> PathBuf {
         match self {
             Self::Create { folder, name, .. } => folder.join(name),
             Self::Transfer { task, .. } => task.source.clone(),
@@ -41,7 +42,8 @@ impl Job {
             Self::Restore(entry) => entry.payload.clone(),
         }
     }
-    fn target(&self) -> Option<&Path> {
+    /// The requested destination. Conflict resolution can choose another name.
+    pub fn target(&self) -> Option<&Path> {
         match self {
             Self::Transfer { task, .. } => Some(&task.requested),
             Self::Restore(entry) => Some(&entry.original),
@@ -151,6 +153,19 @@ pub fn run(
     trash: &Trash,
     catalog_file: &Path,
     cancel: &Control,
+    progress: impl FnMut(Progress),
+    resolve: impl FnMut(Conflict) -> Decision,
+) -> Report {
+    run_batch(&jobs, trash, catalog_file, cancel, progress, resolve)
+}
+
+/// A caller that needs to report interrupted jobs can keep the immutable
+/// requests until it receives the final report, without cloning every path.
+pub fn run_batch(
+    jobs: &[Job],
+    trash: &Trash,
+    catalog_file: &Path,
+    cancel: &Control,
     mut progress: impl FnMut(Progress),
     mut resolve: impl FnMut(Conflict) -> Decision,
 ) -> Report {
@@ -158,7 +173,7 @@ pub fn run(
     let total = jobs.len();
     let mut catalog = Catalog::load(catalog_file).ok();
     let mut sent = Instant::now();
-    for (index, job) in jobs.into_iter().enumerate() {
+    for (index, job) in jobs.iter().enumerate() {
         let source = job.origin();
         let mut policy = Collision::Ask;
         let mut update = |staged| {

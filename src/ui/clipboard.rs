@@ -285,13 +285,26 @@ impl Desktop {
             .filter(|offer| {
                 clipboard.is_local() && clipboard.content().as_ref() == Some(&offer.content)
             })
-            .map(|o| (o.operation, o.rows.to_vec()));
-        if let Some((operation, rows)) = local {
-            if operation == Operation::Move {
-                self.clipboard.take();
-                let _ = clipboard.set_content(None::<&ContentProvider>);
+            .map(|o| (o.operation, o.rows.to_vec(), o.content.clone()));
+        if let Some((operation, rows, provider)) = local {
+            // A rejected paste leaves the original cut available. Dispatch
+            // can re-enter GTK, so also re-check ownership before clearing.
+            if self.send_files(rows, dest, operation, copy_labels)
+                && operation == Operation::Move
+                && self.clipboard_requests.generation.get() == request
+                && clipboard.is_local()
+                && clipboard.content().as_ref() == Some(&provider)
+                && self
+                    .clipboard
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|o| o.content == provider)
+                && clipboard.set_content(None::<&ContentProvider>).is_ok()
+            {
+                self.clipboard
+                    .borrow_mut()
+                    .take_if(|o| o.content == provider);
             }
-            self.send_files(rows, dest, operation, copy_labels);
             return;
         }
         self.clipboard.take();
@@ -416,12 +429,12 @@ impl Desktop {
                                         Operation::Copy
                                     },
                                     copy_labels,
-                                )
+                                );
                             }
                         },
                     );
                 } else {
-                    d.send_files(rows, dest, op, copy_labels)
+                    d.send_files(rows, dest, op, copy_labels);
                 }
             },
         )

@@ -242,15 +242,22 @@ impl Desktop {
         work: impl FnOnce() -> T + Send + 'static,
         done: impl FnOnce(&Self, T) + 'static,
     ) {
+        self.worker_result(work, move |app, result| match result {
+            Ok(x) => done(app, x),
+            Err(_) => app.alert_active("后台任务意外停止，请检查结果后再试"),
+        });
+    }
+    fn worker_result<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&Self, std::thread::Result<T>) + 'static,
+    ) {
         let guard = self.app.hold();
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(work).await;
             if let Some(app) = weak.upgrade() {
-                match result {
-                    Ok(x) => done(&app, x),
-                    Err(_) => app.alert_active("后台任务意外停止，请检查结果后再试"),
-                }
+                done(&app, result);
             }
             drop(guard);
         });
@@ -460,7 +467,7 @@ impl Desktop {
             return;
         }
         if self.queue.borrow().busy() {
-            self.alert_active("请先完成或取消当前文件任务");
+            self.alert_busy_queue("请先完成或取消当前文件任务");
             return;
         }
         let Some(previous) = self.previous.take() else {

@@ -100,17 +100,18 @@ impl Desktop {
             return;
         }
         let path = self.catalog_path.clone();
-        self.worker(
+        self.worker_result(
             move || Catalog::change(&path, edit),
             move |d, result| {
                 d.editing_catalog.set(false);
                 match result {
-                    Ok((catalog, ())) => {
+                    Ok(Ok((catalog, ()))) => {
                         d.catalog.replace(catalog);
                         d.redraw_all();
                         d.alert(id, success);
                     }
-                    Err(e) => d.alert(id, &format!("未保存更改 · {e}")),
+                    Ok(Err(e)) => d.alert(id, &format!("未保存更改 · {e}")),
+                    Err(_) => d.alert(id, "标签保存意外停止，请重新检查标签"),
                 }
                 d.run_next();
             },

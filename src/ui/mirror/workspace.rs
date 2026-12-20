@@ -226,7 +226,7 @@ impl Desktop {
     }
     pub(in crate::ui) fn save_workspace(&self) {
         if self.queue.borrow().busy() {
-            self.alert_active("文件任务完成后再保存工作台");
+            self.alert_busy_queue("文件任务完成后再保存工作台");
             return;
         }
         if self.bench().has_unloaded() {
@@ -315,7 +315,7 @@ impl Desktop {
 impl Desktop {
     pub(in crate::ui) fn continue_workspace(&self) {
         if self.queue.borrow().busy() {
-            self.alert_active("请等待文件任务结束再继续工作台");
+            self.alert_busy_queue("请等待文件任务结束再继续工作台");
             return;
         }
         let Some(saved) = self

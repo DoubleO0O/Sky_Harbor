@@ -1,15 +1,23 @@
+mod queue;
+
 use super::{Desktop, Id, widgets::*};
 use gtk::{gio, glib, prelude::*};
+pub(super) use queue::Queue;
+use queue::{Cancel, State, Status, Ticket};
 use sky_harbor::{
-    fs_ops::{Control, Failure, Outcome, Stamp},
+    fs_ops::{Failure, Outcome, Stamp},
     jobs::{self, Conflict, Decision, Job, Progress, Report},
     navigation::{Place, Selected, Selection, Target},
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    cell::Cell,
+    collections::BTreeSet,
     fmt::Write as _,
     path::PathBuf,
-    sync::mpsc::{self, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -49,25 +57,66 @@ impl SelectionAtSubmit {
                 .is_some_and(|model| p.selection.borrow().as_ref() == Some(&model))
     }
 }
-struct Running {
-    window: Id,
-    control: Control,
-}
-#[derive(Default)]
-pub(super) struct Queue {
-    waiting: VecDeque<Batch>,
-    running: Option<Running>,
-    history: VecDeque<String>,
-}
-impl Queue {
-    pub fn busy(&self) -> bool {
-        self.running.is_some() || !self.waiting.is_empty()
+fn status_text(s: Status) -> String {
+    let mut text = format!("{}  {}", s.ticket, s.title);
+    match s.state {
+        State::Waiting => {
+            let _ = write!(text, "  ·  等待中，共 {} 项", s.total);
+        }
+        State::Cancelling => text.push_str("  ·  正在取消…"),
+        State::Running(None) => {
+            let _ = write!(text, "  ·  共 {} 项", s.total);
+        }
+        State::Running(Some(p)) => {
+            let _ = write!(text, "  ·  {}/{}", p.current, p.total);
+            if p.staged > 0 {
+                let _ = write!(text, "  ·  已写入暂存 {}", bytes(p.staged));
+            }
+        }
     }
-    pub fn uses(&self, id: Id) -> bool {
-        self.running.as_ref().is_some_and(|r| r.window == id)
-            || self.waiting.iter().any(|b| b.target.window == id)
+    if s.more > 0 {
+        let _ = write!(text, "  ·  另有 {} 批等待", s.more);
     }
+    text
 }
+
+#[derive(Clone, Copy)]
+enum Incomplete {
+    NotStarted,
+    Interrupted,
+}
+
+fn interrupted_entry(
+    ticket: Ticket,
+    title: &str,
+    items: &[Job],
+    reason: Incomplete,
+) -> (String, String) {
+    let count = items.len();
+    let summary = match reason {
+        Incomplete::NotStarted => format!("{ticket}  {title}已取消，{count} 项未开始"),
+        Incomplete::Interrupted => {
+            format!("{ticket}  {title}意外停止，{count} 项结果待核对。请检查源、目标和暂存目录")
+        }
+    };
+    let mut detail = format!(
+        "{}     {summary}\n\n",
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    // This path can run while the user is cancelling a large queued selection.
+    // Bound synchronous work and distinguish requests from real receipts.
+    for item in items.iter().take(128) {
+        let _ = writeln!(detail, "    {}", printable(&item.origin()));
+        if let Some(path) = item.target() {
+            let _ = writeln!(detail, "    原定目标 {}", printable(path));
+        }
+    }
+    if count > 128 {
+        let _ = writeln!(detail, "    另有 {} 项未列出", count - 128);
+    }
+    (summary, detail)
+}
+
 enum Event {
     Progress(Progress),
     Decide(Conflict, mpsc::Sender<Decision>),
@@ -87,7 +136,7 @@ fn conflict_description(stamp: Stamp) -> String {
     }
 }
 
-fn describe(title: &str, report: Report) -> Finished {
+fn describe(ticket: Ticket, title: &str, report: Report) -> Finished {
     let mut summary = format!("{title}  ·  完成 {} 项", report.completed);
     if report.skipped > 0 {
         let _ = write!(summary, "，跳过 {} 项", report.skipped);
@@ -169,7 +218,7 @@ fn describe(title: &str, report: Report) -> Finished {
     Finished {
         report,
         detail: format!(
-            "{}     {}\n\n{detail}",
+            "{}     {ticket}  {}\n\n{detail}",
             chrono::Local::now().format("%H:%M:%S"),
             summary
         ),
@@ -181,7 +230,8 @@ pub(super) struct Activity {
     pub bar: gtk::Box,
     text: gtk::Label,
     spinner: gtk::Spinner,
-    cancel: gtk::Button,
+    cancel: gtk::Box,
+    ticket: Cell<Option<Ticket>>,
 }
 impl Desktop {
     pub(super) fn activity(&self, id: Id) -> Activity {
@@ -189,11 +239,8 @@ impl Desktop {
         bar.add_css_class("activity");
         let spinner = gtk::Spinner::new();
         let text = short("", "");
-        let cancel = labeled(
-            "process-stop-symbolic",
-            "取消任务",
-            self.action(move |d| d.cancel_job(id)),
-        );
+        let cancel = row(0);
+        cancel.set_visible(false);
         let details = labeled(
             "view-list-symbolic",
             "记录",
@@ -207,7 +254,7 @@ impl Desktop {
             self.action(move |d| {
                 if let Some(ui) = d.ui(id) {
                     if d.queue.borrow().uses(id) {
-                        d.alert(id, "任务仍在进行中")
+                        d.alert_busy_window(id, "任务仍在进行中")
                     } else {
                         ui.activity.bar.set_visible(false)
                     }
@@ -225,18 +272,45 @@ impl Desktop {
             text,
             spinner,
             cancel,
+            ticket: Cell::new(None),
         }
     }
-    fn indicate(&self, id: Id, text: &str, busy: bool) {
-        if let Some(ui) = self.ui(id) {
-            let a = &ui.activity;
-            a.text.set_text(text);
-            a.text.set_tooltip_text(Some(text));
-            a.spinner.set_spinning(busy);
-            a.spinner.set_visible(busy);
-            a.cancel.set_visible(busy);
-            a.bar.set_visible(true)
+    // The visual button and its handler have exactly the same lifetime.
+    // Do not reuse a pressed button for the next batch in this window.
+    fn show_job(&self, id: Id, fallback: Option<&str>) {
+        let Some(ui) = self.ui(id) else { return };
+        let a = &ui.activity;
+        let current = self.queue.borrow().status(id);
+        let value = match current {
+            Some(status) => status_text(status),
+            None => {
+                let Some(message) = fallback else { return };
+                message.to_owned()
+            }
+        };
+        let ticket = current.map(|s| s.ticket);
+        if a.ticket.replace(ticket) != ticket {
+            clear(&a.cancel);
+            if let Some(ticket) = ticket {
+                let button = labeled(
+                    "process-stop-symbolic",
+                    "取消本批",
+                    self.action(move |d| d.cancel_job(id, ticket)),
+                );
+                button.set_hexpand(false);
+                button.set_tooltip_text(Some(&format!("只取消本窗口的 {ticket} 批次")));
+                a.cancel.append(&button);
+            }
         }
+        let busy = current.is_some_and(|s| !matches!(s.state, State::Waiting));
+        a.text.set_text(&value);
+        a.text.set_tooltip_text(Some(&value));
+        a.spinner.set_spinning(busy);
+        a.spinner.set_visible(busy);
+        a.cancel.set_visible(ticket.is_some());
+        a.cancel
+            .set_sensitive(current.is_some_and(|s| !matches!(s.state, State::Cancelling)));
+        a.bar.set_visible(true);
     }
     pub(super) fn history(&self, id: Id) {
         let Some(ui) = self.ui(id) else { return };
@@ -272,82 +346,102 @@ impl Desktop {
         root.append(&label("仅保留本次运行的最近记录。", "small"));
         ask(&ui, "文件操作记录", &root, &["关闭"], 0, |_| {});
     }
-    pub(super) fn cancel_job(&self, id: Id) {
-        let mut q = self.queue.borrow_mut();
-        if let Some(r) = &q.running
-            && r.window == id
-        {
-            r.control.cancel();
-            self.indicate(id, "正在取消，请等待已提交的步骤结束…", true)
-        } else if q.waiting.iter().any(|b| b.target.window == id) {
-            q.waiting.retain(|b| b.target.window != id);
-            self.indicate(id, "已取消尚未开始的任务", false)
-        }
-    }
-    pub(super) fn submit(&self, target: Target, title: &'static str, items: Vec<Job>) {
-        if items.is_empty() || self.ui(target.window).is_none() {
-            return;
-        }
-        {
-            let mut q = self.queue.borrow_mut();
-            if q.waiting.len() >= 64 {
-                self.alert(target.window, "队列已满，请稍后重试");
-                return;
-            }
-            q.waiting.push_back(Batch {
-                target,
-                title,
-                items,
-                selection: SelectionAtSubmit::capture(self, target),
-            });
-            if q.running.is_some() {
-                self.indicate(
-                    target.window,
-                    &format!("{title} 已加入队列  ·  等待 {} 批", q.waiting.len()),
-                    true,
+    fn cancel_job(&self, id: Id, ticket: Ticket) {
+        let result = self.queue.borrow_mut().cancel(id, ticket);
+        match result {
+            Cancel::Stale => {}
+            Cancel::Requested => self.show_job(id, None),
+            Cancel::Removed(batch) => {
+                self.unfinished(
+                    batch.target,
+                    ticket,
+                    batch.title,
+                    &batch.items,
+                    Incomplete::NotStarted,
                 );
-                return;
             }
         }
-        self.run_next()
     }
+
+    fn unfinished(
+        &self,
+        target: Target,
+        ticket: Ticket,
+        title: &str,
+        items: &[Job],
+        reason: Incomplete,
+    ) {
+        let (summary, detail) = interrupted_entry(ticket, title, items, reason);
+        self.queue.borrow_mut().record(detail);
+        self.dismiss_finished_blockers();
+        self.show_job(target.window, Some(&summary));
+        if matches!(reason, Incomplete::Interrupted) {
+            self.alert(target.window, &summary);
+            self.refresh_devices();
+            self.redraw_all();
+        }
+    }
+
+    pub(super) fn submit(&self, target: Target, title: &'static str, items: Vec<Job>) -> bool {
+        if items.is_empty() || self.ui(target.window).is_none() {
+            return false;
+        }
+        let batch = Batch {
+            target,
+            title,
+            items,
+            selection: SelectionAtSubmit::capture(self, target),
+        };
+        if !self.queue.borrow_mut().push(batch) {
+            self.alert(target.window, "队列已满，未加入本批，请稍后重试");
+            return false;
+        }
+        self.show_job(target.window, None);
+        self.run_next();
+        true
+    }
+
     pub(super) fn run_next(&self) {
-        if self.editing_catalog.get() || self.queue.borrow().running.is_some() {
+        if self.editing_catalog.get() {
             return;
         }
-        let batch = self.queue.borrow_mut().waiting.pop_front();
-        let Some(Batch {
+        let Some((ticket, batch, cancel)) = self.queue.borrow_mut().start() else {
+            return;
+        };
+        let Batch {
             target,
             title,
             items,
             selection,
-        }) = batch
-        else {
-            return;
-        };
+        } = batch;
         let id = target.window;
-        let cancel = Control::default();
-        self.queue.borrow_mut().running = Some(Running {
-            window: id,
-            control: cancel.clone(),
-        });
-        self.indicate(id, &format!("{title}  ·  共 {} 项", items.len()), true);
+        self.show_job(id, None);
         let catalog = self.catalog_path.clone();
         let trash = self.trash.clone();
-        let (tx, rx) = mpsc::channel();
+        // Only progress can be coalesced. Never discard a decision or a
+        // terminal report, even if the main loop has fallen behind.
+        let (tx, rx) = mpsc::sync_channel(1);
         let guard = self.app.hold();
+        let submitted = Arc::new(items);
+        let jobs = submitted.clone();
         gio::spawn_blocking(move || {
-            let report = jobs::run(
-                items,
+            let report = jobs::run_batch(
+                &jobs,
                 &trash,
                 &catalog,
                 &cancel,
                 |p| {
-                    if tx.send(Event::Progress(p)).is_err() {
-                        cancel.cancel()
+                    if matches!(
+                        tx.try_send(Event::Progress(p)),
+                        Err(mpsc::TrySendError::Disconnected(_))
+                    ) {
+                        cancel.cancel();
                     }
                 },
                 |conflict| {
+                    if cancel.is_cancelled() {
+                        return Decision::Cancel;
+                    }
                     let (decision, wait) = mpsc::channel();
                     if tx.send(Event::Decide(conflict, decision)).is_err() {
                         return Decision::Cancel;
@@ -362,7 +456,7 @@ impl Desktop {
                     Decision::Cancel
                 },
             );
-            let _ = tx.send(Event::Done(Box::new(describe(title, report))));
+            let _ = tx.send(Event::Done(Box::new(describe(ticket, title, report))));
         });
         let weak = self.weak.clone();
         glib::timeout_add_local(Duration::from_millis(24), move || {
@@ -373,38 +467,46 @@ impl Desktop {
             loop {
                 match rx.try_recv() {
                     Ok(Event::Progress(p)) => {
-                        let bytes = if p.staged > 0 {
-                            format!("    ·    已写入暂存 {}", bytes(p.staged))
-                        } else {
-                            String::new()
-                        };
-                        app.indicate(
-                            id,
-                            &format!("{title}    {}/{}{bytes}", p.current, p.total),
-                            true,
-                        )
+                        if app.queue.borrow_mut().progress(ticket, p) {
+                            app.show_job(id, None);
+                        }
                     }
-                    Ok(Event::Decide(c, tx)) => app.conflict(id, c, tx),
+                    Ok(Event::Decide(c, tx)) => {
+                        if app.queue.borrow().accepts(ticket) {
+                            app.conflict(id, ticket, c, tx);
+                        } else {
+                            let _ = tx.send(Decision::Cancel);
+                        }
+                    }
                     Ok(Event::Done(done)) => {
-                        let highlight = selection
-                            .as_ref()
-                            .is_some_and(|s| s.unchanged(&app, target));
-                        app.completed(target, *done, highlight);
-                        app.run_next();
+                        if app.queue.borrow_mut().finish(ticket) {
+                            let highlight = selection
+                                .as_ref()
+                                .is_some_and(|s| s.unchanged(&app, target));
+                            app.completed(target, *done, highlight);
+                            app.run_next();
+                        }
                         return glib::ControlFlow::Break;
                     }
                     Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(TryRecvError::Disconnected) => {
-                        app.queue.borrow_mut().running.take();
-                        app.indicate(id, "任务意外停止，请检查源、目标和暂存目录", false);
-                        app.run_next();
+                        if app.queue.borrow_mut().finish(ticket) {
+                            app.unfinished(
+                                target,
+                                ticket,
+                                title,
+                                &submitted,
+                                Incomplete::Interrupted,
+                            );
+                            app.run_next();
+                        }
                         return glib::ControlFlow::Break;
                     }
                 }
             }
         });
     }
-    fn conflict(&self, id: Id, c: Conflict, tx: mpsc::Sender<Decision>) {
+    fn conflict(&self, id: Id, ticket: Ticket, c: Conflict, tx: mpsc::Sender<Decision>) {
         let Some(ui) = self.ui(id) else { return };
         let body = column(10);
         body.add_css_class("form");
@@ -427,6 +529,7 @@ impl Desktop {
         let note = label("替换会将整个旧目标存入备份目录。文件夹不会合并。", "small");
         note.set_wrap(true);
         body.append(&note);
+        let weak = self.weak.clone();
         ask(
             &ui,
             "处理同名项目",
@@ -434,27 +537,27 @@ impl Desktop {
             &["取消任务", "跳过", "保留两份", "替换并备份"],
             1,
             move |answer| {
-                let _ = tx.send(match answer {
+                let Some(app) = weak.upgrade() else { return };
+                if !app.queue.borrow().accepts(ticket) {
+                    let _ = tx.send(Decision::Cancel);
+                    return;
+                }
+                let chosen = match answer {
                     Some(1) => Decision::Skip,
                     Some(2) => Decision::KeepBoth,
                     Some(3) => Decision::Replace,
                     _ => Decision::Cancel,
-                });
+                };
+                if chosen == Decision::Cancel {
+                    app.cancel_job(id, ticket);
+                }
+                let _ = tx.send(chosen);
             },
         );
     }
     fn completed(&self, target: Target, mut finished: Finished, can_highlight: bool) {
-        {
-            let mut q = self.queue.borrow_mut();
-            q.running.take();
-            q.history.push_front(finished.detail);
-            let mut size = 0usize;
-            q.history.retain(|r| {
-                size = size.saturating_add(r.len());
-                size <= 8 * 1024 * 1024 || r.len() == size
-            });
-            q.history.truncate(32);
-        }
+        self.queue.borrow_mut().record(finished.detail);
+        self.dismiss_finished_blockers();
         if let Some(catalog) = finished.report.catalog.take() {
             self.catalog.replace(catalog);
         }
@@ -517,7 +620,7 @@ impl Desktop {
             self.reload_pane(id, n)
         }
         self.refresh_devices();
-        self.indicate(target.window, &finished.summary, false);
+        self.show_job(target.window, Some(&finished.summary));
     }
 }
 
