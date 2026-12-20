@@ -349,18 +349,44 @@ fn sort() -> gtk::CustomSorter {
             .into()
     })
 }
-fn reveal(view: &gtk::Widget, pos: u32, focus: bool) {
+// A one-column grid still wraps horizontally. Follow vertical list semantics
+// without moving the cursor or changing an existing range. On a focused but
+// unselected row GTK normally selects that row first, using its range anchor.
+fn list_arrows(view: &gtk::GridView) {
+    use gtk::gdk::{Key, ModifierType as Mod};
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(|controller, key, _, state| {
+        if !matches!(key, Key::Left | Key::Right | Key::KP_Left | Key::KP_Right)
+            || state.intersects(Mod::ALT_MASK | Mod::SUPER_MASK | Mod::HYPER_MASK | Mod::META_MASK)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(row) = controller
+            .widget()
+            .and_then(|w| w.focus_child())
+            .filter(|w| w.has_focus())
+        else {
+            return glib::Propagation::Proceed;
+        };
+        if !state.contains(Mod::CONTROL_MASK)
+            && !row.state_flags().contains(gtk::StateFlags::SELECTED)
+        {
+            let flags = (false, state.contains(Mod::SHIFT_MASK));
+            let _ = row.activate_action("listitem.select", Some(&flags.to_variant()));
+        }
+        glib::Propagation::Stop
+    });
+    view.add_controller(keys);
+}
+fn reveal(view: &gtk::GridView, pos: u32, focus: bool) {
     let flags = if focus {
         gtk::ListScrollFlags::FOCUS
     } else {
         gtk::ListScrollFlags::NONE
     };
-    if let Some(list) = view.downcast_ref::<gtk::ListView>() {
-        list.scroll_to(pos, flags, None)
-    }
-    if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
-        grid.scroll_to(pos, flags, None)
-    }
+    view.scroll_to(pos, flags, None)
 }
 fn stats(ui: &PaneUi, selection: &gtk::MultiSelection, miss: usize) {
     let count = selection.n_items();
@@ -437,19 +463,16 @@ impl Desktop {
                 d.open_item(target, &value)
             }
         };
-        let view: gtk::Widget = if tiles {
-            let grid = gtk::GridView::new(Some(selection.clone()), Some(fac));
-            grid.set_min_columns(1);
-            grid.set_max_columns(12);
-            grid.set_enable_rubberband(true);
-            grid.connect_activate(move |_, pos| activate(pos));
-            grid.upcast()
-        } else {
-            let list = gtk::ListView::new(Some(selection.clone()), Some(fac));
-            list.set_enable_rubberband(true);
-            list.connect_activate(move |_, pos| activate(pos));
-            list.upcast()
-        };
+        // For list rows a single-column grid bounds off-screen widget setup
+        // during rapid tab changes, including accessibility notifications.
+        let view = gtk::GridView::new(Some(selection.clone()), Some(fac));
+        view.set_min_columns(1);
+        view.set_max_columns(if tiles { 12 } else { 1 });
+        if !tiles {
+            list_arrows(&view);
+        }
+        view.set_enable_rubberband(true);
+        view.connect_activate(move |_, pos| activate(pos));
         view.add_css_class("directory");
         ui.view.replace(Some(view.clone()));
         ui.selection.replace(Some(selection.clone()));
@@ -774,5 +797,79 @@ impl Desktop {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk::gdk::{Key, ModifierType as Mod};
+
+    #[test]
+    #[ignore = "requires a dedicated graphical GTK session"]
+    fn horizontal_list_keys_keep_focus_and_use_the_selection_anchor() {
+        gtk::init().expect("test requires a graphical session");
+        let names = gtk::StringList::new(&["one", "two", "three", "four"]);
+        let selection = gtk::MultiSelection::new(Some(names));
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            item.set_child(Some(&gtk::Label::new(Some("row"))));
+        });
+        let view = gtk::GridView::new(Some(selection.clone()), Some(factory));
+        view.set_min_columns(1);
+        view.set_max_columns(1);
+        list_arrows(&view);
+        let controls = view.observe_controllers();
+        let keys = (0..controls.n_items())
+            .find_map(|i| controls.item(i).and_downcast::<gtk::EventControllerKey>())
+            .expect("list key controller");
+        assert_eq!(keys.propagation_phase(), gtk::PropagationPhase::Capture);
+        let press =
+            |key: Key, state: Mod| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &state]);
+        let selected = || {
+            (0..4)
+                .filter(|&i| selection.is_selected(i))
+                .collect::<Vec<_>>()
+        };
+
+        let window = gtk::Window::new();
+        window.set_default_size(320, 320);
+        window.set_child(Some(&view));
+        window.present();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !window.is_active() || view.width() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the test window did not get focus"
+            );
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Select the first row, move just the cursor to the third, then
+        // extend using the same anchor GTK uses for vertical navigation.
+        view.activate_action("list.select-item", Some(&(0u32, false, false).to_variant()))
+            .unwrap();
+        reveal(&view, 2, true);
+        let cursor = view.focus_child().unwrap();
+        assert!(cursor.has_focus());
+        assert_eq!(selected(), [0]);
+        for arrow in [Key::Left, Key::Right, Key::KP_Left, Key::KP_Right] {
+            assert!(press(arrow, Mod::CONTROL_MASK));
+            assert!(press(arrow, Mod::CONTROL_MASK | Mod::SHIFT_MASK));
+            assert!(!press(arrow, Mod::ALT_MASK));
+            assert!(!press(arrow, Mod::SUPER_MASK));
+        }
+        assert!(!press(Key::Down, Mod::empty()));
+        assert_eq!(selected(), [0]);
+        assert!(press(Key::Left, Mod::SHIFT_MASK));
+        assert_eq!(selected(), [0, 1, 2]);
+        assert!(press(Key::Right, Mod::empty()));
+        assert_eq!(selected(), [0, 1, 2]);
+        assert!(selection.unselect_all());
+        assert!(press(Key::Right, Mod::empty()));
+        assert_eq!(selected(), [2]);
+        assert!(cursor.has_focus());
+        window.close();
     }
 }

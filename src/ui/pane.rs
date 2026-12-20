@@ -34,7 +34,7 @@ pub(super) struct PaneUi {
     pub task: RefCell<Control>,
     pub serial: Cell<u64>,
     pub busy: gtk::Spinner,
-    pub view: RefCell<Option<gtk::Widget>>,
+    pub view: RefCell<Option<gtk::GridView>>,
 }
 impl PaneUi {
     // A drag can outlive the click gesture and come from another window.
@@ -120,7 +120,7 @@ impl PaneUi {
 fn row_under_pointer(click: &gtk::GestureClick, x: f64, y: f64) -> Option<gtk::Widget> {
     let mut widget = click.widget()?.pick(x, y, gtk::PickFlags::DEFAULT)?;
     while let Some(parent) = widget.parent() {
-        if parent.is::<gtk::ListView>() || parent.is::<gtk::GridView>() {
+        if parent.is::<gtk::GridView>() {
             return Some(widget);
         }
         widget = parent;
@@ -293,11 +293,7 @@ impl Desktop {
                     && let Some(view) = pane.view.borrow().clone()
                 {
                     let blank = row_under_pointer(press, x, y).is_none();
-                    if let Some(list) = view.downcast_ref::<gtk::ListView>() {
-                        list.set_enable_rubberband(blank);
-                    } else if let Some(grid) = view.downcast_ref::<gtk::GridView>() {
-                        grid.set_enable_rubberband(blank);
-                    }
+                    view.set_enable_rubberband(blank);
                 }
                 app.focus_pane(id, n)
             }

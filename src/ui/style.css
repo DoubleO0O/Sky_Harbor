@@ -9,7 +9,7 @@
 @define-color harbor_accent #155dc8;
 @define-color harbor_teal #0d8276;
 
-window.harbor, .harbor .pane, .harbor listview, .harbor gridview {
+window.harbor, .harbor .pane, .harbor gridview {
   color: @harbor_ink;
   background-color: @harbor_bg;
 }
@@ -30,7 +30,7 @@ window.harbor, .harbor .pane, .harbor listview, .harbor gridview {
 .harbor button.flat:disabled { color: alpha(@harbor_ink,0.31); }
 .harbor .tool, .harbor .tool > button { padding: 5px 6px; }
 .harbor .tool > button { margin: -5px -6px; }
-.harbor button:focus-visible, .harbor listview > row:focus-visible, .harbor gridview > child:focus-visible {
+.harbor button:focus-visible, .harbor gridview > child:focus-visible {
   outline: 2px solid @harbor_accent;
   outline-offset: -2px;
 }
@@ -134,17 +134,17 @@ window.harbor, .harbor .pane, .harbor listview, .harbor gridview {
 .harbor .table-head { padding: 8px 28px 8px 54px; border-bottom: 1px solid @harbor_edge; }
 .harbor .small, .harbor .tags, .harbor .file-detail { color: @harbor_muted; font-size: 12px; }
 .harbor .directory { padding: 5px 10px; }
-.harbor .directory > row, .harbor .directory > child { border-radius: 7px; color: @harbor_ink; padding: 0; }
+.harbor .directory > child { border-radius: 7px; color: @harbor_ink; padding: 0; }
 /* Reserve the filled background for an actual selection. Pointer feedback
    stays on the edge and icon without shifting the row or tinting its text. */
-.harbor .directory > row:hover, .harbor .directory > child:hover {
+.harbor .directory > child:hover {
   background: transparent;
   box-shadow: inset 0 0 0 1px alpha(@harbor_accent, .45);
 }
-.harbor .directory > row:hover .file-row image, .harbor .directory > child:hover .file-tile image {
+.harbor .directory > child:hover .file-row image, .harbor .directory > child:hover .file-tile image {
   color: @harbor_accent;
 }
-.harbor .directory > row:selected, .harbor .directory > child:selected {
+.harbor .directory > child:selected {
   background: @harbor_select;
   color: @harbor_ink;
   box-shadow: none;
