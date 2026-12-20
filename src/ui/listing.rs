@@ -10,8 +10,9 @@ use sky_harbor::{
         Catalog,
         scan::{self, Filter, Item, Kind},
     },
+    devices::Inventory,
     fs_ops::{
-        Control, DirectoryId,
+        Control, DirectoryId, Failure,
         trash::{Entry, Trash},
     },
     navigation::{Place, Selection, Tab, Target, View},
@@ -40,15 +41,16 @@ impl FileRow {
 enum ResultPart {
     Directory(DirectoryId, Option<std::os::fd::OwnedFd>),
     Items(Vec<FileRow>),
-    Done(Result<usize, String>),
+    Done(Result<usize, Failure>),
 }
 fn read(
     tab: Tab,
     catalog: Catalog,
     trash: Trash,
+    inventory: &Inventory,
     control: &Control,
     sink: &SyncSender<ResultPart>,
-) -> Result<usize, String> {
+) -> Result<usize, Failure> {
     let look = catalog.lookup();
     let mut failures = 0;
     let send = |batch: Vec<FileRow>| {
@@ -56,16 +58,20 @@ fn read(
     };
     let mut batch = Vec::new();
     match tab.place {
-        Place::Directory { path, .. } => {
-            let id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
+        Place::Directory { .. } => {
+            control.check()?;
+            let directory = scan::Directory::open(&tab.place, inventory)?;
             let watch = tab
                 .query
                 .is_empty()
-                .then(|| watch::open(&path).ok())
+                .then(|| watch::open(directory.file()).ok())
                 .flatten();
-            id.verify(&path).map_err(|e| e.to_string())?;
-            if sink.send(ResultPart::Directory(id, watch)).is_err() {
-                return Err("已停止读取".into());
+            directory.verify()?;
+            if sink
+                .send(ResultPart::Directory(directory.id(), watch))
+                .is_err()
+            {
+                return Err(Failure::Cancelled);
             }
             let filter = Filter {
                 text: tab.query.clone(),
@@ -73,11 +79,10 @@ fn read(
                 hidden: tab.show_hidden,
                 recursive: !tab.query.is_empty(),
             };
-            let stats = scan::scan(&path, &filter, &catalog, control, |items| {
+            let stats = directory.scan(&filter, &catalog, control, |items| {
                 send(items.into_iter().map(|i| FileRow::new(i, None)).collect())
-            })
-            .map_err(|e| e.to_string())?;
-            id.verify(&path).map_err(|e| e.to_string())?;
+            })?;
+            directory.verify()?;
             return Ok(stats.inaccessible);
         }
         Place::Label(id) => {
@@ -101,7 +106,7 @@ fn read(
             }
         }
         Place::Trash => {
-            for entry in trash.entries().map_err(|e| e.to_string())? {
+            for entry in trash.entries()? {
                 if control.is_cancelled() {
                     break;
                 }
@@ -391,7 +396,11 @@ fn initial_layout(ui: &PaneUi) -> impl Fn() -> bool + use<> {
 }
 
 impl Desktop {
-    pub(super) fn listing(&self, target: Target, mut tab: Tab, ui: &Rc<PaneUi>) {
+    pub(super) fn listing(&self, target: Target, tab: Tab, ui: &Rc<PaneUi>) {
+        self.list_once(target, tab, ui, true);
+    }
+
+    fn list_once(&self, target: Target, mut tab: Tab, ui: &Rc<PaneUi>, retry: bool) {
         let original = !tab.query.is_empty() || !matches!(tab.place, Place::Directory { .. });
         let compact = ui.root.has_css_class("compact");
         let tiles = tab.view == View::Icons;
@@ -524,6 +533,7 @@ impl Desktop {
         let (tx, rx) = mpsc::sync_channel(6);
         let task = ui.task.borrow().clone();
         let catalog = self.catalog.borrow().clone();
+        let inventory = self.inventory.borrow().clone();
         let trash = self.trash.clone();
         let wanted = std::mem::take(&mut tab.selected);
         let searching = !tab.query.is_empty();
@@ -537,7 +547,7 @@ impl Desktop {
             _ => "文件夹是空的",
         };
         self.reader.schedule(move || {
-            let result = read(tab, catalog, trash, &task, &tx);
+            let result = read(tab, catalog, trash, &inventory, &task, &tx);
             let _ = tx.send(ResultPart::Done(result));
         });
         let weak = self.weak.clone();
@@ -659,8 +669,18 @@ impl Desktop {
                         p.selection.take();
                         p.view.take();
                         p.busy.stop();
-                        p.content(&message("dialog-warning-symbolic", "无法打开此位置", &e));
-                        p.status.set_text("读取失败");
+                        if retry && matches!(e, Failure::MountChanged) {
+                            p.content(&placeholder("正在重新核对设备…"));
+                            p.status.set_text("挂载发生变化，已暂停读取");
+                            d.recheck_listing(target, &p, generation);
+                        } else {
+                            p.content(&message(
+                                "dialog-warning-symbolic",
+                                "无法打开此位置",
+                                &e.to_string(),
+                            ));
+                            p.status.set_text("读取失败");
+                        }
                         return glib::ControlFlow::Break;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -674,6 +694,42 @@ impl Desktop {
             glib::ControlFlow::Continue
         });
     }
+    fn recheck_listing(&self, target: Target, ui: &Rc<PaneUi>, generation: u64) {
+        let weak = self.weak.clone();
+        let panel = Rc::downgrade(ui);
+        glib::spawn_future_local(async move {
+            let Some(d) = weak.upgrade() else { return };
+            let ok = d.recheck_mounts().await;
+            let Some(p) = panel.upgrade() else { return };
+            // A refresh that changed availability has already rendered the
+            // new state. Never replace another tab or a more recent attempt.
+            if p.serial.get() != generation {
+                return;
+            }
+            let tab = d
+                .browser
+                .borrow()
+                .window(target.window)
+                .and_then(|w| w.panes.get(target.pane))
+                .map(|pane| pane.tab().clone());
+            let Some(tab) = tab.filter(|tab| tab.id == target.tab) else {
+                return;
+            };
+            if !ok || !d.inventory.borrow().online(&tab.place) {
+                p.content(&message(
+                    "drive-removable-media-symbolic",
+                    "未能核对原卷",
+                    "请核对设备并按 F5 刷新。",
+                ));
+                p.status.set_text("已停止读取");
+                return;
+            }
+            p.stop();
+            p.task.replace(Control::default());
+            d.list_once(target, tab, &p, false);
+        });
+    }
+
     pub(super) fn open_item(&self, t: Target, row: &FileRow) {
         if row.trash.is_some() {
             self.alert(t.window, "请先从回收站恢复此项");

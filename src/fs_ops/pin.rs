@@ -17,7 +17,8 @@ const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CL
 pub struct DirectoryId {
     device: u64,
     inode: u64,
-    mount: u64,
+    pub(crate) mount: u64,
+    unique_mount: Option<u64>,
     birth: Option<(i64, u32)>,
 }
 impl DirectoryId {
@@ -43,8 +44,14 @@ impl DirectoryId {
         if !mask.contains(StatxFlags::MNT_ID) {
             return Err(io::Error::other("无法核对挂载身份"));
         }
+        // Since Linux 6.8 this ID is never recycled, unlike mountinfo IDs.
+        // Ask for it separately: both results use the same statx field.
+        const UNIQUE: StatxFlags = StatxFlags::from_bits_retain(0x4000);
+        let extra = statx(file, "", AtFlags::EMPTY_PATH, UNIQUE)?;
+        let unique_mount = (extra.stx_mask & UNIQUE.bits() != 0).then_some(extra.stx_mnt_id);
         Ok(Self {
             device: stamp.device,
+            unique_mount,
             inode: stamp.inode,
             mount: x.stx_mnt_id,
             birth: mask

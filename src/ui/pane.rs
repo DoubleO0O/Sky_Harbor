@@ -22,6 +22,7 @@ pub(super) struct PaneUi {
     pub location: gtk::Entry,
     pub search: gtk::SearchEntry,
     pub body: gtk::Box,
+    pub home_capacities: RefCell<Vec<super::home::DriveCapacity>>,
     press: gtk::GestureClick,
     file_drop: gtk::DropTarget,
     pub pending_row: Rc<Cell<Option<glib::WeakRef<gtk::Widget>>>>,
@@ -66,6 +67,7 @@ impl PaneUi {
         }
     }
     pub fn stop(&self) {
+        self.home_capacities.take();
         self.pending_row.take();
         if let Some(source) = self.watch.take() {
             source.remove()
@@ -75,6 +77,7 @@ impl PaneUi {
         self.busy.stop();
     }
     pub fn content(&self, child: &impl IsA<gtk::Widget>) {
+        self.home_capacities.take();
         clear(&self.body);
         self.body.append(child)
     }
@@ -309,6 +312,7 @@ impl Desktop {
             location,
             search,
             body,
+            home_capacities: RefCell::default(),
             press,
             file_drop,
             pending_row,

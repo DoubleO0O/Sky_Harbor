@@ -96,6 +96,8 @@ pub enum Failure {
     SameObject,
     #[error("文件或目录已经变化，请刷新后再试")]
     Changed,
+    #[error("挂载位置发生变化，请刷新并核对原卷")]
+    MountChanged,
     #[error("已取消，未发布临时内容")]
     Cancelled,
     #[error("校验失败，已保留源文件")]

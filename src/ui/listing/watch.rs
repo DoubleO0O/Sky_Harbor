@@ -10,7 +10,10 @@ use gtk::{
 };
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags as R, WatchFlags as W};
 use sky_harbor::{
-    catalog::{Catalog, scan::Item},
+    catalog::{
+        Catalog,
+        scan::{Directory, Item},
+    },
     fs_ops::DirectoryId,
     navigation::{Place, Target},
 };
@@ -28,13 +31,13 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn open(path: &Path) -> rustix::io::Result<OwnedFd> {
+pub(super) fn open(directory: &std::fs::File) -> rustix::io::Result<OwnedFd> {
     let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     inotify::add_watch(
         &fd,
-        path,
+        // Follow exactly our own procfs descriptor, never the public path.
+        format!("/proc/self/fd/{}", directory.as_raw_fd()),
         W::ONLYDIR
-            | W::DONT_FOLLOW
             | W::CREATE
             | W::DELETE
             | W::MOVE
@@ -121,9 +124,12 @@ impl Changes {
     }
 
     fn resolve(self, path: &Path, id: DirectoryId, catalog: &Catalog) -> Update {
-        if self.lost || id.verify(path).is_err() {
+        if self.lost {
             return Update::Gone;
         }
+        let Ok(directory) = Directory::reopen(path, id) else {
+            return Update::Gone;
+        };
         if self.all {
             return Update::Rescan;
         }
@@ -132,12 +138,11 @@ impl Changes {
             .names
             .into_iter()
             .map(|name| {
-                let file = path.join(name);
-                let item = Item::read(file.clone(), &lookup).ok();
-                (file, item)
+                let item = directory.entry(&name, &lookup).ok();
+                (path.join(name), item)
             })
             .collect();
-        if id.verify(path).is_err() {
+        if directory.verify().is_err() {
             return Update::Gone;
         }
         Update::Partial(rows)
@@ -341,7 +346,7 @@ mod tests {
         let root = dir.path();
         let first = OsStr::from_bytes(b"file\xff");
         let id = DirectoryId::read(root).unwrap();
-        let fd = open(root).unwrap();
+        let fd = open(Directory::reopen(root, id).unwrap().file()).unwrap();
         fs::write(root.join(first), b"hi").unwrap();
         fs::write(root.join(".hidden"), b"hi").unwrap();
         fs::rename(root.join(first), root.join("new")).unwrap();
@@ -389,12 +394,35 @@ mod tests {
     }
 
     #[test]
+    fn watch_registration_follows_the_pin_even_after_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("here");
+        fs::create_dir(&root).unwrap();
+        let id = DirectoryId::read(&root).unwrap();
+        let pin = Directory::reopen(&root, id).unwrap();
+        let old = tmp.path().join("elsewhere");
+        fs::rename(&root, &old).unwrap();
+        fs::create_dir(&root).unwrap();
+        let fd = open(pin.file()).unwrap();
+        drop(pin);
+        fs::write(root.join("substitute"), "different").unwrap();
+        fs::write(old.join("original"), "expected").unwrap();
+        let mut changes = Changes::default();
+        changes.drain(&fd, true);
+        assert_eq!(changes.names, BTreeSet::from(["original".into()]));
+        assert!(matches!(
+            changes.resolve(&root, id, &Catalog::default()),
+            Update::Gone
+        ));
+    }
+
+    #[test]
     fn never_rebinds_to_a_substitute_directory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("here");
         fs::create_dir(&root).unwrap();
         let id = DirectoryId::read(&root).unwrap();
-        let fd = open(&root).unwrap();
+        let fd = open(Directory::reopen(&root, id).unwrap().file()).unwrap();
         fs::rename(&root, dir.path().join("elsewhere")).unwrap();
         fs::create_dir(&root).unwrap();
         let mut change = Changes::default();

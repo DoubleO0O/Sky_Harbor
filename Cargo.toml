@@ -23,7 +23,7 @@ gdk-wayland = { package = "gdk4-wayland", version = "0.10", optional = true, fea
 wayland-client = { version = "0.31", optional = true }
 getrandom = "0.4"
 png = { version = "0.18", optional = true }
-rustix = { version = "1.1", features = ["fs", "process", "net", "time", "system"] }
+rustix = { version = "1.1", features = ["fs", "event", "process", "net", "time", "system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

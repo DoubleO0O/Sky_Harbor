@@ -168,10 +168,22 @@ impl Desktop {
     }
 
     pub(in crate::ui) async fn verify_devices(&self) -> bool {
+        self.await_inventory(true).await
+    }
+
+    // Multiple readers may all notice the same expired snapshot. Join an
+    // in-flight probe instead of invalidating one another's work.
+    pub(in crate::ui) async fn recheck_mounts(&self) -> bool {
+        self.await_inventory(false).await
+    }
+
+    async fn await_inventory(&self, fresh: bool) -> bool {
         let Some(done) = self.discovery.subscribe() else {
             return false;
         };
-        self.refresh_devices();
+        if fresh || matches!(self.discovery.phase.get(), Phase::Idle | Phase::Ready) {
+            self.refresh_devices();
+        }
         glib::future_with_timeout(Duration::from_secs(6), self.discovery.verified(done))
             .await
             .unwrap_or(false)

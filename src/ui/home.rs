@@ -106,6 +106,67 @@ fn drive_name(v: &Volume) -> String {
         v.name.clone()
     }
 }
+
+fn drive_state(v: &Volume) -> &'static str {
+    if v.mount.is_none() {
+        "未挂载"
+    } else if v.readonly {
+        "只读"
+    } else {
+        "已挂载"
+    }
+}
+
+// These handles belong to one rendered home page. The inventory index is
+// valid only while the layout (including device order and identity) matches.
+pub(super) struct DriveCapacity {
+    index: usize,
+    button: gtk::Button,
+    bar: gtk::ProgressBar,
+    text: gtk::Label,
+}
+
+impl DriveCapacity {
+    fn update(&self, v: &Volume, inventory: &Inventory) {
+        let measured = v.available.is_some();
+        self.bar.set_visible(measured);
+        self.text.set_wrap(measured);
+        self.text.set_ellipsize(if measured {
+            gtk::pango::EllipsizeMode::None
+        } else {
+            gtk::pango::EllipsizeMode::End
+        });
+        let detail = if let Some(free) = v.available {
+            self.bar.set_fraction(if v.total == 0 {
+                0.0
+            } else {
+                1.0 - free.min(v.total) as f64 / v.total as f64
+            });
+            format!(
+                "{} 可用  /  {}    ·    {}",
+                bytes(free),
+                bytes(v.total),
+                v.fs_type
+            )
+        } else {
+            let hint = if v.mount.is_some() {
+                "可用容量未知"
+            } else if inventory.can_manage(v) {
+                "点击挂载"
+            } else {
+                "请使用系统磁盘工具"
+            };
+            format!("{}    ·    {}    ·    {hint}", bytes(v.total), v.fs_type)
+        };
+        self.text.set_text(&detail);
+        self.button.set_tooltip_text(Some(&format!(
+            "{} · {}\n{detail}",
+            drive_name(v),
+            drive_state(v)
+        )));
+    }
+}
+
 impl Desktop {
     pub(super) fn watch_devices(&self) {
         let monitor = gio::VolumeMonitor::get();
@@ -131,6 +192,7 @@ impl Desktop {
         if before == *self.inventory.borrow() {
             return;
         }
+        let same_layout = before.same_layout(&self.inventory.borrow());
         if self.inventory.borrow().available() {
             self.workspace_devices();
         }
@@ -163,9 +225,29 @@ impl Desktop {
             {
                 viewer.invalidated()
             }
-            self.refresh_sidebar(id);
+            // Replacing a pressed button cancels its click before release.
+            // Capacity-only changes need neither new actions nor new panes.
+            if !same_layout {
+                self.refresh_sidebar(id);
+            }
             for (n, (place, affected)) in places.iter().enumerate() {
-                if matches!(place, Place::Home)
+                let home = matches!(place, Place::Home);
+                if home
+                    && same_layout
+                    && let Some(pane) = self.pane_ui(id, n)
+                {
+                    let inv = self.inventory.borrow();
+                    for card in pane.home_capacities.borrow().iter() {
+                        if let (Some(old), Some(current)) =
+                            (before.volumes.get(card.index), inv.volumes.get(card.index))
+                            && (old.total != current.total || old.available != current.available)
+                            && card.button.is_ancestor(&pane.body)
+                        {
+                            card.update(current, &inv);
+                        }
+                    }
+                }
+                if (home && !same_layout)
                     || before.online(place) != self.inventory.borrow().online(place)
                 {
                     self.reload_pane(id, n)
@@ -471,6 +553,7 @@ impl Desktop {
             ));
         }
         page.append(&folders);
+        let mut capacities = Vec::with_capacity(inv.volumes.len());
         for external in [false, true] {
             page.append(&label(
                 if external {
@@ -481,7 +564,12 @@ impl Desktop {
                 "subhead",
             ));
             let drives = flow(2);
-            for v in inv.volumes.iter().filter(|v| v.removable == external) {
+            for (index, v) in inv
+                .volumes
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.removable == external)
+            {
                 let card = row(4);
                 card.add_css_class("drive-card");
                 let v1 = v.clone();
@@ -501,55 +589,27 @@ impl Desktop {
                 let info = column(7);
                 let top = row(5);
                 top.append(&short(&drive_name(v), "tile-name"));
-                let state = if v.mount.is_none() {
-                    "未挂载"
-                } else if v.readonly {
-                    "只读"
-                } else {
-                    "已挂载"
-                };
                 top.append(&label(
-                    state,
+                    drive_state(v),
                     if v.mount.is_some() { "online" } else { "muted" },
                 ));
                 info.append(&top);
-                if let Some(free) = v.available {
-                    let progress = gtk::ProgressBar::new();
-                    progress.set_fraction(if v.total == 0 {
-                        0.0
-                    } else {
-                        1.0 - free.min(v.total) as f64 / v.total as f64
-                    });
-                    if external {
-                        progress.add_css_class("external")
-                    }
-                    info.append(&progress);
-                    let text = format!(
-                        "{} 可用  /  {}    ·    {}",
-                        bytes(free),
-                        bytes(v.total),
-                        v.fs_type
-                    );
-                    let capacity = label(&text, "small");
-                    capacity.set_hexpand(true);
-                    capacity.set_wrap(true);
-                    capacity.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                    capacity.set_max_width_chars(36);
-                    info.append(&capacity);
-                    b.set_tooltip_text(Some(&format!("{} · {state}\n{text}", drive_name(v))));
-                } else {
-                    let detail = if v.mount.is_some() {
-                        "可用容量未知"
-                    } else if inv.can_manage(v) {
-                        "点击挂载"
-                    } else {
-                        "请使用系统磁盘工具"
-                    };
-                    info.append(&short(
-                        &format!("{}    ·    {}    ·    {detail}", bytes(v.total), v.fs_type),
-                        "small",
-                    ))
+                let capacity = DriveCapacity {
+                    index,
+                    button: b.clone(),
+                    bar: gtk::ProgressBar::new(),
+                    text: label("", "small"),
+                };
+                if external {
+                    capacity.bar.add_css_class("external")
                 }
+                capacity.text.set_hexpand(true);
+                capacity.text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                capacity.text.set_max_width_chars(36);
+                capacity.update(v, &inv);
+                info.append(&capacity.bar);
+                info.append(&capacity.text);
+                capacities.push(capacity);
                 content.append(&info);
                 b.set_child(Some(&content));
                 card.append(&b);
@@ -606,6 +666,7 @@ impl Desktop {
         let count = inv.volumes.iter().filter(|v| v.mount.is_some()).count();
         ui.status.set_text(&format!("已挂载 {count} 个卷"));
         ui.content(&scroll(&page));
+        ui.home_capacities.replace(capacities);
     }
     fn open_cloud(&self, id: Id, entry: &Cloud) {
         match &entry.target {

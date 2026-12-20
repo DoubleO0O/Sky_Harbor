@@ -1,5 +1,7 @@
 //! Enumerate real block volumes and their current mount points.
 //! No formatting, raw device access, privilege escalation or forced unmount.
+mod mounts;
+
 use crate::{
     fs_ops::Control,
     navigation::{Place, VolumeRef},
@@ -11,6 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -54,6 +57,8 @@ pub struct Inventory {
     pub volumes: Vec<Volume>,
     // A failed scan does not establish the absence of a covering volume.
     unknown: bool,
+    // Only a live discovery can authorize a directory descriptor.
+    mounts: Option<Arc<mounts::Mounts>>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +108,30 @@ fn useful(value: &Option<String>) -> Option<String> {
 }
 
 impl Inventory {
+    /// Capacity readings can change without changing any device actions.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        self.unknown == other.unknown
+            && self.volumes.len() == other.volumes.len()
+            && self.volumes.iter().zip(&other.volumes).all(|(a, b)| {
+                let mut card = a.clone();
+                card.available = b.available;
+                card.total = b.total;
+                card == *b
+            })
+    }
+
+    pub(crate) fn matches_mount(&self, path: &Path, id: crate::fs_ops::DirectoryId) -> bool {
+        !self.unknown
+            && self
+                .mounts
+                .as_ref()
+                .is_some_and(|m| m.matches(path, id.mount))
+    }
+
+    pub(crate) fn mounts_current(&self) -> bool {
+        self.mounts.as_ref().is_some_and(|m| m.current())
+    }
+
     pub fn available(&self) -> bool {
         !self.unknown
     }
@@ -124,6 +153,7 @@ impl Inventory {
     }
 
     pub fn discover() -> io::Result<Self> {
+        let mounts = mounts::Mounts::capture()?;
         let out=process::run(Command::new("/usr/bin/lsblk").env("LC_ALL","C").args(["--json","--bytes","--output",
             "NAME,PATH,TYPE,PKNAME,LABEL,UUID,FSTYPE,MOUNTPOINTS,MODEL,SIZE,TRAN,RM,RO,HOTPLUG,SERIAL"]),
             &Control::default(),Duration::from_secs(5),4*1024*1024)?;
@@ -158,6 +188,13 @@ impl Inventory {
                 },
             );
         }
+        if !mounts.current() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "探测时挂载发生变化",
+            ));
+        }
+        result.mounts = Some(Arc::new(mounts));
         Ok(result)
     }
 
@@ -261,7 +298,8 @@ impl Inventory {
             return false;
         }
         let Some(v) = volume else { return true };
-        if !self.unambiguous(&v.uuid) {
+        if !self.unambiguous(&v.uuid) || self.mounts.as_ref().is_some_and(|m| !m.contains(&v.root))
+        {
             return false;
         }
         // More than one filesystem can be stacked at the same mountpoint.

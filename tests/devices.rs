@@ -24,6 +24,25 @@ fn usb_with_mounts(mounts: &[&str]) -> Inventory {
 }
 
 #[test]
+fn capacity_alone_does_not_replace_the_device_buttons() {
+    let original = sample("abc");
+    let mut changed = original.clone();
+    changed.volumes[0].total *= 2;
+    changed.volumes[1].available = Some(42);
+    assert_ne!(original, changed);
+    assert!(original.same_layout(&changed));
+    changed.volumes[1].available = Some(0);
+    assert!(changed.same_layout(&original));
+    changed.volumes[1].readonly = true;
+    assert!(!original.same_layout(&changed));
+    assert!(!original.same_layout(&sample("xyz")));
+    assert!(!Inventory::unavailable().same_layout(&Inventory::default()));
+    let mut reordered = original.clone();
+    reordered.volumes.reverse();
+    assert!(!original.same_layout(&reordered));
+}
+
+#[test]
 fn stale_drive_cards_never_open_a_changed_mount_or_medium() {
     let root = Path::new("/mnt");
     let old = usb_with_mounts(&["/mnt"]);
