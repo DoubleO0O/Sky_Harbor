@@ -2,7 +2,8 @@
 //! another owner or change the user's directory handler.
 use super::{Desktop, Id, Mode, Request, argument, widgets::*};
 use gtk::{gio, glib, prelude::*};
-use std::{ffi::OsStr, fs, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
+use sky_harbor::fs_ops::EntryId;
+use std::{ffi::OsStr, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
 const NAME: &str = "org.freedesktop.FileManager1";
 const OBJECT: &str = "/org/freedesktop/FileManager1";
 const SPEC: &str = r#"<node>
@@ -149,14 +150,14 @@ impl Desktop {
         }
         Ok(())
     }
-    pub(super) fn properties(&self, id: Id, paths: Vec<PathBuf>) {
+    pub(super) fn properties(&self, id: Id, items: Vec<(PathBuf, EntryId)>) {
         self.worker(
             move || {
                 let mut info = String::new();
                 use std::fmt::Write as _;
-                for p in paths {
+                for (p, expected) in items {
                     let _ = writeln!(info, "{}", printable(&p));
-                    if let Ok(m) = fs::symlink_metadata(&p) {
+                    if let Ok(m) = expected.metadata(&p) {
                         let kind = if m.is_dir() {
                             "文件夹"
                         } else if m.is_symlink() {
@@ -181,7 +182,7 @@ impl Desktop {
                             );
                         }
                     } else {
-                        info.push_str("无法读取属性\n\n")
+                        info.push_str("项目已变化或无法读取属性，请刷新后重新选择\n\n")
                     }
                 }
                 info

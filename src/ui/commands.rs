@@ -236,7 +236,7 @@ impl Desktop {
     pub(super) fn selected_properties(&self, id: Id) {
         let rows = self.require_selection(id);
         if !rows.is_empty() {
-            self.properties(id, rows.into_iter().map(|r| r.item.path).collect())
+            self.properties(id, rows.into_iter().map(|r| r.item.into_entry()).collect())
         }
     }
     pub(super) fn create_item(&self, id: Id, directory: bool) {

@@ -372,6 +372,7 @@ impl Desktop {
         let restore_workspace =
             automatic && loc.groups.is_empty() && missing == 0 && self.has_workspace();
         let mut changed = std::collections::BTreeSet::new();
+        let mut properties = Vec::new();
         if loc.groups.is_empty() {
             if automatic && missing == 0 && self.previous.borrow().is_some() && !restore_workspace {
                 self.resume()
@@ -383,6 +384,9 @@ impl Desktop {
             let mut browser = self.browser.borrow_mut();
             let mut explicit = None;
             for (path, selection) in loc.groups {
+                if req.mode == Mode::Properties {
+                    properties.extend(selection.iter().map(|(p, s)| (p.clone(), s.entry())));
+                }
                 let place = self.inventory.borrow().folder(path);
                 let target = if req.new_window {
                     let t = if let Some(id) = explicit {
@@ -430,8 +434,8 @@ impl Desktop {
                     &format!("{missing} 个位置不存在、不可访问或不是本地文件"),
                 )
             }
-            if req.mode == Mode::Properties {
-                self.properties(id, req.paths);
+            if !properties.is_empty() {
+                self.properties(id, properties);
             }
         } else if missing > 0 {
             eprintln!("Sky Harbor：{missing} 个位置不存在、不可访问或不是本地文件");

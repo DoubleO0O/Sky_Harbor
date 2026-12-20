@@ -2,7 +2,7 @@
 pub mod scan;
 use crate::{
     devices::Inventory,
-    fs_ops::{Receipt, Stamp},
+    fs_ops::{EntryId, Receipt, Stamp},
     navigation::{Place, VolumeRef},
     storage,
 };
@@ -396,7 +396,7 @@ impl Catalog {
     pub fn set_many(&mut self, paths: &[PathBuf], id: u64, present: bool) -> io::Result<()> {
         let items = paths
             .iter()
-            .map(|path| Ok((path.clone(), Stamp::read(path)?)))
+            .map(|path| Ok((path.clone(), EntryId::read(path)?)))
             .collect::<io::Result<Vec<_>>>()?;
         self.edit_many(&items, &BTreeMap::from([(id, present)]))
     }
@@ -404,7 +404,7 @@ impl Catalog {
     /// selection before mutating a binding, including when a dialog was open.
     pub fn edit_many(
         &mut self,
-        items: &[(PathBuf, Stamp)],
+        items: &[(PathBuf, EntryId)],
         edits: &BTreeMap<u64, bool>,
     ) -> io::Result<()> {
         if edits.keys().any(|id| self.label(*id).is_none()) {
@@ -418,10 +418,9 @@ impl Catalog {
             if !p.is_absolute() {
                 return Err(storage::invalid());
             }
-            let identity = Identity::read(p)?;
-            if Stamp::read(p)? != *expected || Identity::read(p)? != identity {
-                return Err(io::Error::other("选中的项目已变化，请刷新后重新选择"));
-            }
+            let identity = expected
+                .inspect(p, Identity::read)
+                .map_err(|_| io::Error::other("选中的项目已变化，请刷新后重新选择"))?;
             checked.insert(p.clone(), identity);
         }
         self.entries.retain_mut(|e| {
@@ -495,10 +494,20 @@ impl Catalog {
         receipt: &Receipt,
         copy_tags: bool,
     ) -> io::Result<()> {
-        if !receipt.source_removed && !copy_tags {
+        if plan.is_empty() || (!receipt.source_removed && !copy_tags) {
             return Ok(());
         }
         let destination = &receipt.path;
+        let published = EntryId {
+            parent: receipt.published_in,
+            stamp: receipt.published,
+        };
+        let verify_destination = || {
+            published
+                .verify(destination)
+                .map_err(|_| io::Error::other("传输目标已变化，未重新绑定彩色标签"))
+        };
+        verify_destination()?;
         let mut changes = Vec::new();
         let before = self.lookup();
         let mut moved = BTreeSet::new();
@@ -534,6 +543,7 @@ impl Catalog {
                 moved.insert(prior.path.as_path());
             }
         }
+        verify_destination()?;
         let targets: BTreeSet<_> = changes.iter().map(|e| &e.path).collect();
         self.entries
             .retain(|e| !targets.contains(&e.path) && !moved.contains(e.path.as_path()));

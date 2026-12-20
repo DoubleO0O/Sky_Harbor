@@ -45,6 +45,11 @@ impl Item {
         }
     }
 
+    pub fn into_entry(self) -> (PathBuf, EntryId) {
+        let id = self.id();
+        (self.path, id)
+    }
+
     pub fn read(path: PathBuf, labels: &Lookup<'_>) -> io::Result<Self> {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;

@@ -15,6 +15,61 @@ fn sample_selection() -> Selected {
 }
 
 #[test]
+fn resolve_relative_links_only_in_the_parent_seen_by_the_listing() {
+    use std::os::unix::fs::symlink;
+    let d = tempdir().unwrap();
+    let parent = d.path().join("folder");
+    let other = d.path().join("other");
+    let item = parent.join("item");
+    fs::create_dir_all(parent.join("target")).unwrap();
+    fs::create_dir_all(other.join("target")).unwrap();
+    symlink("target", &item).unwrap();
+    fs::hard_link(&item, other.join("item")).unwrap();
+    let selected = EntryId::read(&item).unwrap();
+    assert_eq!(
+        OpenTarget::resolve(item.clone(), selected).unwrap(),
+        OpenTarget::Directory(parent.join("target"))
+    );
+    fs::rename(&parent, d.path().join("kept")).unwrap();
+    fs::rename(&other, &parent).unwrap();
+    let now = EntryId::read(&item).unwrap();
+    assert_eq!(selected.stamp, now.stamp);
+    assert_ne!(selected.parent, now.parent);
+    assert!(OpenTarget::resolve(item.clone(), selected).is_err());
+    assert!(selected.metadata(&item).is_err());
+    assert!(now.metadata(&item).unwrap().is_symlink());
+    assert_eq!(
+        OpenTarget::resolve(item, now).unwrap(),
+        OpenTarget::Directory(parent.join("target"))
+    );
+}
+
+#[test]
+fn opening_preserves_public_file_names_and_rejects_special_or_broken_targets() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    let d = tempdir().unwrap();
+    let file = d.path().join(OsString::from_vec(b"raw-\xff".to_vec()));
+    let alias = d.path().join("alias");
+    let broken = d.path().join("broken");
+    let socket = d.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    fs::write(&file, b"contents").unwrap();
+    symlink(&file, &alias).unwrap();
+    symlink("missing", &broken).unwrap();
+    for path in [file, alias] {
+        let selected = EntryId::read(&path).unwrap();
+        assert_eq!(
+            OpenTarget::resolve(path.clone(), selected).unwrap(),
+            OpenTarget::File(path)
+        );
+    }
+    for path in [broken, socket] {
+        let selected = EntryId::read(&path).unwrap();
+        assert!(OpenTarget::resolve(path, selected).is_err());
+    }
+}
+
+#[test]
 fn locate_binds_each_selected_file_to_the_generation_seen_by_the_worker() {
     let dir = tempdir().unwrap();
     let file = dir.path().join(OsString::from_vec(b"raw-\xff".to_vec()));

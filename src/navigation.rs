@@ -17,6 +17,33 @@ pub type TabId = u64;
 /// The same pathname may refer to a different object when the tab is redrawn.
 pub type Selection = BTreeMap<PathBuf, Selected>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    Directory(PathBuf),
+    File(PathBuf),
+}
+
+impl OpenTarget {
+    /// Resolve relative links inside the directory observed by the listing.
+    /// The public file name is needed by the desktop URI handler.
+    pub fn resolve(path: PathBuf, expected: EntryId) -> io::Result<Self> {
+        let directory = expected.inspect(&path, |pinned| {
+            let target = pinned.metadata()?;
+            if target.is_dir() {
+                pinned.canonicalize().map(Some)
+            } else if target.is_file() {
+                Ok(None)
+            } else {
+                Err(io::Error::other("不能打开特殊项目"))
+            }
+        })?;
+        Ok(match directory {
+            Some(dir) => Self::Directory(dir),
+            None => Self::File(path),
+        })
+    }
+}
+
 /// A recycle-bin action also depends on the original directory and the
 /// metadata record. Keep that extra state only for selected trash rows.
 #[derive(Debug, Clone, PartialEq, Eq)]

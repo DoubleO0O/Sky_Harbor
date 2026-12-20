@@ -170,10 +170,7 @@ impl Desktop {
         hint.set_wrap(true);
         hint.set_max_width_chars(40);
         body.append(&hint);
-        let selected: Vec<_> = rows
-            .into_iter()
-            .map(|r| (r.item.path, r.item.stamp))
-            .collect();
+        let selected: Vec<_> = rows.into_iter().map(|r| r.item.into_entry()).collect();
         let weak = self.weak.clone();
         ask(
             &ui,

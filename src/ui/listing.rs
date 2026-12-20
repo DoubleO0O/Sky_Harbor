@@ -15,11 +15,10 @@ use sky_harbor::{
         Control, DirectoryId, Failure,
         trash::{Entry, Trash},
     },
-    navigation::{Place, Selected, Selection, Tab, Target, View},
+    navigation::{OpenTarget, Place, Selected, Selection, Tab, Target, View},
 };
 use std::{
     cell::Cell,
-    path::PathBuf,
     rc::Rc,
     sync::mpsc::{self, SyncSender, TryRecvError},
     time::{Duration, Instant},
@@ -742,32 +741,32 @@ impl Desktop {
             return;
         }
         self.focus_pane(t.window, t.pane);
+        let Some(pane) = self.pane_ui(t.window, t.pane) else {
+            return;
+        };
+        let generation = pane.serial.get();
+        let panel = Rc::downgrade(&pane);
         let path = row.item.path.clone();
-        let stamp = row.item.stamp;
+        let expected = row.item.id();
         self.worker(
-            move || {
-                if sky_harbor::fs_ops::Stamp::read(&path).ok() != Some(stamp) {
-                    return None;
-                }
-                if path.is_dir() {
-                    return path.canonicalize().ok().map(|p| (true, p));
-                }
-                if path.is_file() {
-                    return Some((false, path));
-                }
-                None
-            },
-            move |d, res: Option<(bool, PathBuf)>| {
-                if d.target(t.window) != Some(t) {
+            move || OpenTarget::resolve(path, expected),
+            move |d, res| {
+                let Some(p) = panel.upgrade() else { return };
+                if d.target(t.window) != Some(t)
+                    || p.serial.get() != generation
+                    || !d
+                        .pane_ui(t.window, t.pane)
+                        .is_some_and(|live| Rc::ptr_eq(&p, &live))
+                {
                     return;
                 }
                 match res {
-                    Some((true, p)) => {
+                    Ok(OpenTarget::Directory(p)) => {
                         let place = d.inventory.borrow().folder(p);
                         d.visit(t.window, place)
                     }
-                    Some((false, p)) => d.launch(t.window, &gio::File::for_path(p).uri()),
-                    None => d.alert(t.window, "此项已变化、不可打开或链接失效"),
+                    Ok(OpenTarget::File(p)) => d.launch(t.window, &gio::File::for_path(p).uri()),
+                    Err(_) => d.alert(t.window, "此项已变化、不可打开或链接失效"),
                 }
             },
         );

@@ -3,7 +3,7 @@ use sky_harbor::{
         Catalog, CloudTarget, Color,
         scan::{Filter, Item, Kind, scan},
     },
-    fs_ops::{Control, DirectoryId, Failure, Operation, Outcome, Transfer},
+    fs_ops::{Control, DirectoryId, EntryId, Failure, Operation, Outcome, Transfer},
 };
 use std::{fs, os::unix::fs::symlink, path::PathBuf};
 use tempfile::tempdir;
@@ -229,7 +229,6 @@ fn cloud_only_accepts_web_or_an_existing_mounted_directory() {
 
 #[test]
 fn multi_label_dialog_keeps_mixed_tags_and_rejects_replacement_atomically() {
-    use sky_harbor::fs_ops::Stamp;
     use std::collections::BTreeMap;
     let d = tempdir().unwrap();
     let (a, b) = (d.path().join("a"), d.path().join("b"));
@@ -238,8 +237,8 @@ fn multi_label_dialog_keeps_mixed_tags_and_rejects_replacement_atomically() {
     let mut c = Catalog::default();
     c.set_many(std::slice::from_ref(&b), 3, true).unwrap();
     let selection = [
-        (a.clone(), Stamp::read(&a).unwrap()),
-        (b.clone(), Stamp::read(&b).unwrap()),
+        (a.clone(), EntryId::read(&a).unwrap()),
+        (b.clone(), EntryId::read(&b).unwrap()),
     ];
     c.edit_many(&selection, &BTreeMap::from([(1, true), (2, true)]))
         .unwrap();
@@ -257,6 +256,75 @@ fn multi_label_dialog_keeps_mixed_tags_and_rejects_replacement_atomically() {
     assert_eq!(c.tags(&a), vec![c.label(2).unwrap().clone()]);
     assert!(c.tags(&b).is_empty());
 }
+
+#[test]
+fn a_replaced_parent_aborts_the_whole_label_transaction_even_for_a_hard_link() {
+    use std::collections::BTreeMap;
+    let d = tempdir().unwrap();
+    let parent = d.path().join("parent");
+    let other = d.path().join("other");
+    let stable = d.path().join("stable");
+    let item = parent.join("item");
+    let db = d.path().join("catalog.json");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(&stable, "stable").unwrap();
+    fs::write(&item, "shared").unwrap();
+    fs::hard_link(&item, other.join("item")).unwrap();
+    let selected = [
+        (stable.clone(), EntryId::read(&stable).unwrap()),
+        (item.clone(), EntryId::read(&item).unwrap()),
+    ];
+    Catalog::change(&db, |c| {
+        c.edit_many(&selected, &BTreeMap::from([(1, true)]))
+    })
+    .unwrap();
+    let bytes = fs::read(&db).unwrap();
+    fs::rename(&parent, d.path().join("kept")).unwrap();
+    fs::rename(&other, &parent).unwrap();
+    let now = EntryId::read(&item).unwrap();
+    assert_eq!(selected[1].1.stamp, now.stamp);
+    assert_ne!(selected[1].1.parent, now.parent);
+    let changed = Catalog::change(&db, |c| {
+        let added = c.add_label("Ocean", Color::Teal)?;
+        c.edit_many(&selected, &BTreeMap::from([(1, false), (added, true)]))
+    });
+    assert!(changed.is_err());
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+    let saved = Catalog::load(&db).unwrap();
+    assert_eq!(saved.tags(&stable), [saved.label(1).unwrap().clone()]);
+    assert_eq!(saved.labels.len(), 3);
+}
+
+#[test]
+fn a_move_receipt_cannot_rebind_labels_in_a_substitute_parent() {
+    let d = tempdir().unwrap();
+    let from = d.path().join("original");
+    let parent = d.path().join("parent");
+    let other = d.path().join("other");
+    let to = parent.join("result");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(&from, "shared").unwrap();
+    fs::hard_link(&from, other.join("result")).unwrap();
+    let mut c = Catalog::default();
+    c.set_many(std::slice::from_ref(&from), 2, true).unwrap();
+    let plan = c.plan(&from);
+    let Outcome::Done(receipt) = Transfer::new(&from, &to, Operation::Move)
+        .run(&Control::default())
+        .unwrap()
+    else {
+        panic!()
+    };
+    fs::rename(&parent, d.path().join("kept")).unwrap();
+    fs::rename(&other, &parent).unwrap();
+    let now = EntryId::read(&to).unwrap();
+    assert_eq!(receipt.published, now.stamp);
+    assert_ne!(receipt.published_in, now.parent);
+    assert!(c.published(&plan, &receipt, false).is_err());
+    assert!(c.tags(&to).is_empty());
+}
+
 #[test]
 fn label_definition_changes_follow_existing_bindings_by_id() {
     let d = tempdir().unwrap();
