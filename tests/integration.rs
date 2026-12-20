@@ -468,6 +468,7 @@ fn initial_restore_is_complete_or_explicitly_partial_and_reserves_hidden_ids() {
     shell.windows.extend(changes.open);
     shell.validate().unwrap();
     assert!(!plan.expects_updates());
+    assert!(plan.has_unloaded());
     assert!(plan.update(&session, &out, &inv).unwrap().open.is_empty());
     out.cards[1].state = State::Closed;
     assert_eq!(
@@ -476,4 +477,71 @@ fn initial_restore_is_complete_or_explicitly_partial_and_reserves_hidden_ids() {
     );
     out.cards[1].state = State::Visible;
     assert!(plan.update(&session, &out, &inv).unwrap().open.is_empty());
+    assert!(plan.has_unloaded());
+    plan.closed(missing);
+    assert!(!plan.has_unloaded());
+}
+
+#[test]
+fn missing_cards_are_protected_without_polling_until_they_open_or_close() {
+    let mut b = Browser::default();
+    let a = b.new_window(Place::Home).window;
+    let z = b.new_window(Place::Trash).window;
+    let s = Snapshot::capture(b).unwrap();
+    let inv = Inventory::default();
+    let session = Id::random().unwrap();
+    for explicit in [true, false] {
+        let mut plan = Restore::new(s.clone(), session.clone());
+        let mut out = Outcome {
+            status: Status::Partial,
+            cards: vec![CardResult {
+                card: a,
+                state: State::Visible,
+            }],
+        };
+        if explicit {
+            out.cards.push(CardResult {
+                card: z,
+                state: State::Missing,
+            });
+        }
+        let delta = plan.begin(&session, &out, &inv).unwrap();
+        assert_eq!(delta.missing, [z]);
+        assert_eq!(delta.open[0].id, a);
+        assert!(!plan.expects_updates());
+        assert!(plan.has_unloaded());
+        out.status = Status::Completed;
+        out.cards = vec![CardResult {
+            card: z,
+            state: State::Visible,
+        }];
+        assert_eq!(plan.update(&session, &out, &inv).unwrap().open[0].id, z);
+        assert!(!plan.has_unloaded());
+        assert!(!plan.expects_updates());
+    }
+}
+
+#[test]
+fn a_failed_pending_request_does_not_retire_hidden_cards() {
+    let mut b = Browser::default();
+    let z = b.new_window(Place::Trash).window;
+    let inv = Inventory::default();
+    let session = Id::random().unwrap();
+    let mut plan = Restore::new(Snapshot::capture(b).unwrap(), session.clone());
+    let mut out = Outcome {
+        status: Status::Completed,
+        cards: vec![CardResult {
+            card: z,
+            state: State::Hidden,
+        }],
+    };
+    plan.begin(&session, &out, &inv).unwrap();
+    assert!(plan.has_unloaded() && plan.expects_updates());
+    out.status = Status::Unavailable;
+    out.cards[0].state = State::Closed;
+    assert!(plan.update(&session, &out, &inv).is_err());
+    assert!(plan.has_unloaded());
+    out.status = Status::Completed;
+    assert_eq!(plan.update(&session, &out, &inv).unwrap().close, [z]);
+    assert!(!plan.has_unloaded());
 }

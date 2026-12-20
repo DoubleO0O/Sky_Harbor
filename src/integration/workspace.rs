@@ -167,12 +167,22 @@ impl Restore {
             snapshot: self.snapshot.id.clone(),
         }
     }
+    fn unloaded(&self) -> impl Iterator<Item = u64> + '_ {
+        self.snapshot
+            .browser
+            .windows
+            .iter()
+            .map(|w| w.id)
+            .filter(|id| !self.closed.contains(id) && !self.loaded.contains(id))
+    }
+    /// Missing cards no longer need polling, but still belong to the snapshot.
+    /// Only opening or explicitly retiring a card makes it safe to replace.
+    pub fn has_unloaded(&self) -> bool {
+        self.unloaded().next().is_some()
+    }
     pub fn expects_updates(&self) -> bool {
-        self.snapshot.browser.windows.iter().any(|w| {
-            !self.closed.contains(&w.id)
-                && !self.loaded.contains(&w.id)
-                && self.pending.get(&w.id) != Some(&State::Missing)
-        })
+        self.unloaded()
+            .any(|id| self.pending.get(&id) != Some(&State::Missing))
     }
     pub fn is_live(&self, card: u64) -> bool {
         self.loaded.contains(&card)

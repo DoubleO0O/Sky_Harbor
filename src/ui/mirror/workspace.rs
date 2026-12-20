@@ -40,6 +40,13 @@ impl Drop for Active {
 }
 
 impl Workbench {
+    fn has_unloaded(&self) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.plan.has_unloaded())
+    }
+
     // A pending-card poll can complete during a new restore. Retiring a
     // hidden card keeps the on-disk snapshot ID, but changes the local copy.
     // Opening a card can change only the set of live bindings.
@@ -202,14 +209,8 @@ impl Desktop {
             self.alert_active("文件任务完成后再保存工作台");
             return;
         }
-        if self
-            .bench()
-            .active
-            .borrow()
-            .as_ref()
-            .is_some_and(|a| a.plan.expects_updates())
-        {
-            self.alert_active("还有未加载的隐藏卡或离线卡，已保留上次工作台");
+        if self.bench().has_unloaded() {
+            self.alert_active("还有未加载的卡，已保留上次工作台。请先继续恢复");
             return;
         }
         let Ok(saved) = Snapshot::capture(self.browser.borrow().clone()) else {
@@ -525,7 +526,9 @@ impl Desktop {
                         d.poll_workspace(cancel);
                     }
                     Err(e) => {
-                        d.bench().active.take();
+                        // Stop this session's traffic, but keep the unloaded
+                        // descriptors protected until the next restore.
+                        cancel.cancel();
                         d.alert_active(&format!("{e}，已停止等待隐藏卡，可再次继续工作台"));
                     }
                 }
@@ -582,6 +585,27 @@ mod tests {
             .replace(Some(Rc::new(Snapshot::capture(browser).unwrap())));
         work.links.borrow_mut().insert(first, Weak::new());
         (work, first, second)
+    }
+
+    #[test]
+    fn stopping_a_poll_keeps_the_save_guard_but_an_unrequested_snapshot_does_not() {
+        let (work, first, second) = pair();
+        assert!(!work.has_unloaded());
+        let saved = work.saved.borrow().as_deref().unwrap().clone();
+        let mut plan = Restore::new(saved, Session::random().unwrap());
+        plan.reuse_live(first).unwrap();
+        let cancel = Rc::new(Control::default());
+        work.active.replace(Some(Active {
+            plan,
+            cancel: cancel.clone(),
+            placeholder: None,
+        }));
+        assert!(work.current(&cancel) && work.has_unloaded());
+        cancel.cancel();
+        assert!(!work.current(&cancel));
+        assert!(work.has_unloaded());
+        assert!(work.retire(second).is_some());
+        assert!(!work.has_unloaded());
     }
 
     #[test]
