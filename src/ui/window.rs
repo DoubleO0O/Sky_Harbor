@@ -1,10 +1,10 @@
-use super::{Desktop, Id, pane::PaneUi, widgets::*};
+use super::{Desktop, Id, pane::PaneUi, tabs::Edit, widgets::*};
 use gtk::{
     gdk::{Key, ModifierType as Mod},
     glib,
     prelude::*,
 };
-use sky_harbor::navigation::{CloseTab, Place, Target, View};
+use sky_harbor::navigation::{Place, Target, View};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -70,10 +70,43 @@ pub(super) struct WindowUi {
     view: gtk::Button,
     split: gtk::Button,
     serial: Cell<u64>,
-    pub drive_request: Cell<u64>,
+    navigation: Cell<u64>,
     clipboard_hint: Cell<bool>,
 }
+// One outstanding navigation per window. A closed tab can be reopened
+// with the same Target and Place, but an old reply must stay obsolete.
+pub(super) struct PendingOpen {
+    window: std::rc::Weak<WindowUi>,
+    ticket: u64,
+    target: Target,
+    place: Place,
+}
+
+impl PendingOpen {
+    pub(super) fn current(&self, desktop: &Desktop) -> bool {
+        let id = self.target.window;
+        self.window.upgrade().is_some_and(|ui| {
+            ui.navigation.get() == self.ticket
+                && desktop.ui(id).is_some_and(|live| Rc::ptr_eq(&live, &ui))
+                && desktop.target(id) == Some(self.target)
+                && desktop.active_place(id).as_ref() == Some(&self.place)
+        })
+    }
+}
+
 impl WindowUi {
+    fn advance_navigation(&self) -> u64 {
+        let next = self.navigation.get().wrapping_add(1);
+        self.navigation.set(next);
+        next
+    }
+
+    pub(super) fn leave_page(&self) {
+        self.advance_navigation();
+        self.binding.cancel_preview();
+        self.binding.cancel_placement();
+    }
+
     fn adapt(&self, width: i32) {
         if width > 0 {
             self.width.set(width)
@@ -131,6 +164,16 @@ impl WindowUi {
 }
 
 impl Desktop {
+    pub(super) fn pending_open(&self, id: Id) -> Option<PendingOpen> {
+        let ui = self.ui(id)?;
+        Some(PendingOpen {
+            window: Rc::downgrade(&ui),
+            target: self.target(id)?,
+            place: self.active_place(id)?,
+            ticket: ui.advance_navigation(),
+        })
+    }
+
     pub(super) fn show(&self, id: Id) {
         self.show_window(id, true)
     }
@@ -324,7 +367,7 @@ impl Desktop {
             view,
             split,
             serial: Cell::new(0),
-            drive_request: Cell::new(0),
+            navigation: Cell::new(0),
             clipboard_hint: Cell::new(false),
         });
         let weak = Rc::downgrade(&ui);
@@ -672,6 +715,9 @@ impl Desktop {
             win.focus(index)
         };
         if changed {
+            if let Some(ui) = self.ui(id) {
+                ui.leave_page();
+            }
             self.schedule_checkpoint();
             self.decorate(id);
             self.refresh_sidebar(id)
@@ -725,22 +771,6 @@ impl Desktop {
             self.render(id, t.pane)
         }
     }
-    pub(super) fn close_tab(&self, id: Id, n: usize, tab: u64) {
-        let result = self
-            .browser
-            .borrow_mut()
-            .window_mut(id)
-            .map(|w| w.close_tab(n, tab));
-        match result {
-            Some(CloseTab::LastInWindow) => {
-                if let Some(ui) = self.ui(id) {
-                    ui.win.close()
-                }
-            }
-            Some(CloseTab::Closed) => self.show(id),
-            Some(CloseTab::Missing) | None => (),
-        }
-    }
     fn reopen(&self, id: Id) {
         let reopened = self
             .browser
@@ -777,20 +807,6 @@ impl Desktop {
         }
         self.render(id, t.pane)
     }
-    fn tab_cycle(&self, id: Id, previous: bool, reorder: bool) {
-        let Some(t) = self.target(id) else { return };
-        if let Some(w) = self.browser.borrow_mut().window_mut(id) {
-            let p = w.pane_mut();
-            let len = p.tabs.len();
-            let to = (p.current + if previous { len - 1 } else { 1 }) % len;
-            if reorder {
-                p.reorder(t.tab, to);
-            } else {
-                p.current = to
-            }
-        }
-        self.render(id, t.pane)
-    }
     fn key(&self, id: Id, k: Key, m: Mod) -> bool {
         if let Some(handled) = self.ui(id).and_then(|ui| ui.panels.key(k, m)) {
             return handled;
@@ -816,7 +832,9 @@ impl Desktop {
             (true, false, Key::t) => self.new_tab(id, Place::Home),
             (true, false, Key::n) if shift => self.create_item(id, true),
             (true, false, Key::n) => self.new_window(Place::Home),
-            (true, false, Key::w) => self.close_tab(id, t.pane, t.tab),
+            (true, false, Key::w) => {
+                self.edit_tab(id, t.pane, Edit::Close(t.tab));
+            }
             (true, false, Key::h) => self.toggle_hidden(id),
             (true, false, Key::r) | (false, false, Key::F5) => self.refresh(id),
             (true, false, Key::l) => {
@@ -824,9 +842,25 @@ impl Desktop {
                 p.location.select_region(0, -1);
             }
             (true, false, Key::f) => p.find(),
-            (true, false, Key::Tab | Key::ISO_Left_Tab) => self.tab_cycle(id, shift, false),
+            (true, false, Key::Tab | Key::ISO_Left_Tab) => {
+                self.edit_tab(
+                    id,
+                    t.pane,
+                    Edit::Step {
+                        previous: shift,
+                        reorder: false,
+                    },
+                );
+            }
             (true, false, Key::Page_Up | Key::Page_Down) => {
-                self.tab_cycle(id, k == Key::Page_Up, shift)
+                self.edit_tab(
+                    id,
+                    t.pane,
+                    Edit::Step {
+                        previous: k == Key::Page_Up,
+                        reorder: shift,
+                    },
+                );
             }
             (false, true, Key::Left) => self.navigate(id, -1),
             (false, true, Key::Right) => self.navigate(id, 1),

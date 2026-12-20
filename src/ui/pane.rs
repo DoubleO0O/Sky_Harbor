@@ -1,5 +1,5 @@
 mod address;
-use super::{Desktop, Id, widgets::*};
+use super::{Desktop, Id, tabs::Edit, widgets::*};
 use gtk::{gdk, gio, glib, prelude::*};
 use sky_harbor::{
     fs_ops::{Control, DirectoryId, EntryId},
@@ -81,7 +81,7 @@ impl PaneUi {
         clear(&self.body);
         self.body.append(child)
     }
-    fn hide_search(&self) {
+    fn leave_search(&self) {
         // A hidden GtkText can miss focus-out and keep its input method
         // active when this pane reuses the editor for a different tab.
         if self
@@ -92,6 +92,9 @@ impl PaneUi {
         {
             self.body.grab_focus();
         }
+    }
+    fn hide_search(&self) {
+        self.leave_search();
         self.search.set_visible(false);
     }
 
@@ -275,11 +278,18 @@ impl Desktop {
         let weak = self.weak.clone();
         press.connect_pressed(move |press, _, x, y| {
             if let Some(app) = weak.upgrade() {
+                let Some(pane) = app.pane_ui(id, n) else {
+                    return;
+                };
+                // Blank space and tab buttons need not take focus. Don't let
+                // keyboard input keep going to the other pane's editor.
+                if app.target(id).is_some_and(|t| t.pane != n) {
+                    pane.body.grab_focus();
+                }
                 // A list can move relative to a stationary pointer as the
                 // first sorted batches arrive. Decide at capture time where
                 // the press started, before the view can start a rubberband.
                 if press.current_button() == gdk::BUTTON_PRIMARY
-                    && let Some(pane) = app.pane_ui(id, n)
                     && let Some(view) = pane.view.borrow().clone()
                 {
                     let blank = row_under_pointer(press, x, y).is_none();
@@ -331,6 +341,9 @@ impl Desktop {
         // A close reply for the old page cannot dismiss a newly opened tab.
         if let Some(ui) = self.ui(id) {
             ui.closing.take();
+            if self.target(id).is_some_and(|t| t.pane == n) {
+                ui.leave_page();
+            }
         }
         self.schedule_checkpoint();
         self.render_pane(id, n, false)
@@ -367,6 +380,9 @@ impl Desktop {
         ui.view.take();
         let keep_search = background && ui.search.is_visible() && tab.place.path().is_some();
         if !keep_search {
+            // Two different tabs may have the same nonempty query. Don't
+            // leave a live text selection focused in the incoming page.
+            ui.leave_search();
             if ui.search.text().as_str() != tab.query {
                 ui.search.set_text(&tab.query)
             }
@@ -429,7 +445,7 @@ impl Desktop {
             )
         };
         clear(&ui.tabs);
-        for (index, (key, place)) in tabs.into_iter().enumerate() {
+        for (key, place) in tabs {
             let box_ = row(2);
             box_.set_hexpand(false);
             box_.add_css_class("tab");
@@ -451,14 +467,10 @@ impl Desktop {
                 &text,
                 self.action(move |d| {
                     d.focus_pane(id, n);
-                    if let Some(w) = d.browser.borrow_mut().window_mut(id)
-                        && let Some(p) = w.panes.get_mut(n)
-                    {
-                        p.activate(key);
-                    }
-                    d.render(id, n)
+                    d.edit_tab(id, n, Edit::Select(key));
                 }),
             );
+            btn.set_focus_on_click(false);
             btn.set_width_request(104);
             btn.set_tooltip_text(Some(&self.display_address(&place)));
             if let Some(l) = btn
@@ -472,8 +484,11 @@ impl Desktop {
             let x = tool(
                 "window-close-symbolic",
                 "关闭标签页  Ctrl+W",
-                self.action(move |d| d.close_tab(id, n, key)),
+                self.action(move |d| {
+                    d.edit_tab(id, n, Edit::Close(key));
+                }),
             );
+            x.set_focus_on_click(false);
             x.add_css_class("tab-close");
             box_.append(&x);
             let middle = gtk::GestureClick::new();
@@ -481,7 +496,7 @@ impl Desktop {
             let weak = self.weak.clone();
             middle.connect_pressed(move |_, _, _, _| {
                 if let Some(d) = weak.upgrade() {
-                    d.close_tab(id, n, key)
+                    d.edit_tab(id, n, Edit::Close(key));
                 }
             });
             box_.add_controller(middle);
@@ -497,16 +512,7 @@ impl Desktop {
                 let (Some(d), Ok(from)) = (weak.upgrade(), v.get::<u64>()) else {
                     return false;
                 };
-                let moved = d
-                    .browser
-                    .borrow_mut()
-                    .window_mut(id)
-                    .and_then(|w| w.panes.get_mut(n))
-                    .is_some_and(|p| p.reorder(from, index));
-                if moved {
-                    d.render(id, n)
-                }
-                moved
+                d.edit_tab(id, n, Edit::Move(from, key))
             });
             box_.add_controller(drop);
             ui.tabs.append(&box_);
@@ -596,6 +602,9 @@ impl Desktop {
                 place.path().unwrap_or(&self.home).join(raw)
             }
         };
+        let Some(origin) = self.pending_open(id) else {
+            return;
+        };
         let submitted = text.to_owned();
         self.worker(
             move || {
@@ -615,8 +624,7 @@ impl Desktop {
                 }
             },
             move |d, result: std::io::Result<_>| {
-                if d.target(id) != Some(t)
-                    || d.active_place(id).as_ref() != Some(&place)
+                if !origin.current(d)
                     || d.pane_ui(id, t.pane)
                         .is_none_or(|p| p.location.text().as_str() != submitted)
                 {

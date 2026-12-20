@@ -744,6 +744,9 @@ impl Desktop {
         let Some(pane) = self.pane_ui(t.window, t.pane) else {
             return;
         };
+        let Some(origin) = self.pending_open(t.window) else {
+            return;
+        };
         let generation = pane.serial.get();
         let panel = Rc::downgrade(&pane);
         let path = row.item.path.clone();
@@ -752,7 +755,8 @@ impl Desktop {
             move || OpenTarget::resolve(path, expected),
             move |d, res| {
                 let Some(p) = panel.upgrade() else { return };
-                if d.target(t.window) != Some(t)
+                if !origin.current(d)
+                    || d.target(t.window) != Some(t)
                     || p.serial.get() != generation
                     || !d
                         .pane_ui(t.window, t.pane)

@@ -14,6 +14,7 @@ mod panels;
 mod reader;
 mod renderer;
 mod session;
+mod tabs;
 mod thumbnails;
 mod viewer;
 mod widgets;

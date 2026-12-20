@@ -265,22 +265,14 @@ impl Desktop {
             self.alert(id, "此设备已有操作正在进行，请稍候");
             return;
         }
-        let ticket = ui.drive_request.get().wrapping_add(1);
-        ui.drive_request.set(ticket);
-        let window = Rc::downgrade(&ui);
-        let original = (self.target(id), self.active_place(id));
-        let still_here = move |app: &Desktop| {
-            window.upgrade().is_some_and(|ui| {
-                ui.drive_request.get() == ticket
-                    && app.ui(id).is_some_and(|current| Rc::ptr_eq(&current, &ui))
-                    && original == (app.target(id), app.active_place(id))
-            })
+        let Some(origin) = self.pending_open(id) else {
+            return;
         };
         if !eject && let Some(root) = v.mount.clone() {
             let expected = v.clone();
             glib::spawn_future_local(async move {
                 let verified = d.verify_devices().await;
-                if !still_here(&d) {
+                if !origin.current(&d) {
                     return;
                 }
                 let place = d.inventory.borrow().confirmed_root(&expected, &root);
@@ -335,7 +327,7 @@ impl Desktop {
                     let place = d.inventory.borrow().confirmed_root(&expected, &path);
                     if confirmed && let Some(place) = place {
                         d.alert(id, "已挂载设备");
-                        if still_here(&d) {
+                        if origin.current(&d) {
                             d.visit(id, place)
                         }
                     } else {
@@ -672,11 +664,13 @@ impl Desktop {
         match &entry.target {
             CloudTarget::Mounted(_) => {
                 let saved = entry.clone();
-                let starting = (self.target(id), self.active_place(id));
+                let Some(origin) = self.pending_open(id) else {
+                    return;
+                };
                 self.worker(
                     move || saved.mounted_place(&Inventory::discover()?),
                     move |d, result| {
-                        if starting != (d.target(id), d.active_place(id)) {
+                        if !origin.current(d) {
                             return;
                         }
                         match result {
