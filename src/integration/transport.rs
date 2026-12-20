@@ -311,14 +311,16 @@ impl Connection {
                 notify.take().ok_or(Error::Protocol)?();
                 continue;
             }
-            if (status == Status::Partial && cards.is_empty())
-                || (!cards.is_empty()
-                    && (!distinct(cards.iter().map(|c| c.card))
-                        || t.action.capability() != Capability::Workspace))
+            let outcome = Outcome { status, cards };
+            if (status == Status::Partial && outcome.cards.is_empty())
+                || (!outcome.cards.is_empty()
+                    && (!matches!(t.action, Action::Restore { .. } | Action::Pending { .. })
+                        || !outcome.success()
+                        || !distinct(outcome.cards.iter().map(|c| c.card))))
             {
                 return Err(Error::Protocol);
             }
-            return Ok(Outcome { status, cards });
+            return Ok(outcome);
         }
     }
 }

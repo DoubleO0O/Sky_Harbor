@@ -58,7 +58,12 @@ fn greet(l: &UnixListener, session: &Id, major: u16) -> UnixStream {
             minor: 1,
             nonce,
             session: session.clone(),
-            capabilities: ["locate".into(), "unknown_future_feature".into()].into(),
+            capabilities: [
+                "locate".into(),
+                "workspace".into(),
+                "unknown_future_feature".into(),
+            ]
+            .into(),
         },
     );
     conn
@@ -364,6 +369,79 @@ fn empty_partial_never_completes_a_window_action() {
         Err(Error::Protocol)
     );
     peer.join().unwrap();
+}
+
+#[test]
+fn only_restore_and_pending_may_deliver_card_changes() {
+    let snapshot = Id::random().unwrap();
+    let window: Handle = "test-handle".to_owned().try_into().unwrap();
+    let queries = [
+        Action::Restore {
+            snapshot: snapshot.clone(),
+            cards: vec![SavedCard {
+                card: 1,
+                online: true,
+            }],
+        },
+        Action::Pending {
+            snapshot: snapshot.clone(),
+        },
+    ];
+    let writes = [
+        Action::Save {
+            snapshot: snapshot.clone(),
+            cards: vec![LiveCard {
+                card: 1,
+                window: window.clone(),
+            }],
+        },
+        Action::Attach {
+            snapshot: snapshot.clone(),
+            card: 1,
+            window,
+        },
+        Action::Availability {
+            snapshot,
+            card: 1,
+            online: false,
+        },
+    ];
+    for status in [
+        Status::Completed,
+        Status::Existing,
+        Status::Partial,
+        Status::Denied,
+    ] {
+        for action in queries.iter().chain(&writes) {
+            let (_dir, client, listener) = fixture();
+            let peer = thread::spawn(move || {
+                let session = Id::random().unwrap();
+                let mut conn = greet(&listener, &session, 1);
+                let Frame::Request { request, .. } = recv(&mut conn) else {
+                    panic!()
+                };
+                send(
+                    &mut conn,
+                    Frame::Reply {
+                        session,
+                        request,
+                        status,
+                        cards: vec![CardResult {
+                            card: 1,
+                            state: State::Offline,
+                        }],
+                    },
+                );
+            });
+            let result = client.perform(action.clone(), &Control::default());
+            peer.join().unwrap();
+            if queries.contains(action) && status != Status::Denied {
+                assert_eq!(result.unwrap().status, status);
+            } else {
+                assert_eq!(result, Err(Error::Protocol), "{action:?} {status:?}");
+            }
+        }
+    }
 }
 
 #[test]
