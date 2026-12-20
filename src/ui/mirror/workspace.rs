@@ -1,10 +1,10 @@
 //! The compositor owns placement. The application owns only its own window
 //! descriptions. No saved numeric identifier is treated as proof of a live
 //! window, even when a newly started browser happens to allocate the same ID.
+mod updates;
 use super::{Binding, Desktop, Id, Session, connect, live, send};
 use gtk::{gio, glib, prelude::*};
 use sky_harbor::{
-    devices::Inventory,
     fs_ops::Control,
     integration::{
         Action, Capability, Error, LiveCard, Outcome, Status,
@@ -19,6 +19,7 @@ use std::{
     rc::{Rc, Weak},
     time::Duration,
 };
+use updates::DeviceUpdates;
 
 #[derive(Default)]
 pub(super) struct Workbench {
@@ -32,10 +33,29 @@ struct Active {
     plan: Restore,
     cancel: Rc<Control>,
     placeholder: Option<(Id, Weak<Binding>)>,
+    updates: DeviceUpdates,
+    attaching: BTreeMap<Id, Weak<Control>>,
+}
+impl Active {
+    fn stop(&mut self) {
+        self.cancel.cancel();
+        self.updates.stop();
+        for task in self.attaching.values().filter_map(Weak::upgrade) {
+            task.cancel();
+        }
+        self.attaching.clear();
+    }
+    fn retire(&mut self, id: Id) {
+        self.plan.closed(id);
+        self.updates.retire(id);
+        if let Some(task) = self.attaching.remove(&id).and_then(|t| t.upgrade()) {
+            task.cancel();
+        }
+    }
 }
 impl Drop for Active {
     fn drop(&mut self) {
-        self.cancel.cancel()
+        self.stop()
     }
 }
 
@@ -64,7 +84,7 @@ impl Workbench {
     fn retire(&self, id: Id) -> Option<Session> {
         self.links.borrow_mut().remove(&id);
         if let Some(active) = self.active.borrow_mut().as_mut() {
-            active.plan.closed(id);
+            active.retire(id);
         }
         let mut saved = self.saved.borrow_mut();
         let current = Rc::make_mut(saved.as_mut()?);
@@ -329,6 +349,7 @@ impl Desktop {
             let start = async {
                 let conn = connect(d.mirror.client(), Capability::Workspace, &run).await?;
                 let session = conn.session().clone();
+                let updates = DeviceUpdates::from_request(&action)?;
                 let out = send(conn, action, &run).await?;
                 if d.queue.borrow().busy()
                     || vacant.as_ref().is_some_and(|home| !d.unchanged_home(home))
@@ -344,7 +365,7 @@ impl Desktop {
                     plan.reuse_live(card)?;
                 }
                 let changes = plan.begin(&session, &out, &d.inventory.borrow())?;
-                Ok((plan, changes))
+                Ok((plan, changes, updates))
             }
             .await;
             if !d
@@ -359,7 +380,7 @@ impl Desktop {
             d.bench().operation.take();
             match start {
                 Err(e) => d.alert_active(&format!("{e}，已保留当前页面，可从菜单继续本地会话")),
-                Ok((plan, changes)) => {
+                Ok((plan, changes, updates)) => {
                     let mut placeholder = None;
                     if let Some((id, _)) = vacant {
                         let mut shell = saved.shell(&d.browser.borrow());
@@ -378,8 +399,11 @@ impl Desktop {
                         plan,
                         cancel: cancel.clone(),
                         placeholder,
+                        updates,
+                        attaching: BTreeMap::new(),
                     }));
                     d.apply_workspace(changes, &cancel, true);
+                    d.workspace_devices();
                     d.poll_workspace(cancel);
                 }
             }
@@ -445,9 +469,11 @@ impl Desktop {
 
     fn adopt_card(&self, id: Id, cancel: &Rc<Control>) {
         let Some(ui) = self.ui(id) else { return };
+        let task = Rc::new(Control::default());
         let (session, snapshot) = {
-            let active = self.bench().active.borrow();
-            let Some(a) = active.as_ref() else { return };
+            let mut active = self.bench().active.borrow_mut();
+            let Some(a) = active.as_mut() else { return };
+            a.attaching.insert(id, Rc::downgrade(&task));
             (a.plan.session().clone(), a.plan.snapshot_id().clone())
         };
         let link = ui.binding.clone();
@@ -455,7 +481,6 @@ impl Desktop {
             .links
             .borrow_mut()
             .insert(id, Rc::downgrade(&link));
-        let task = Rc::new(Control::default());
         link.track(&task);
         let owner = cancel.clone();
         let Some(d) = self.weak.upgrade() else { return };
@@ -528,45 +553,13 @@ impl Desktop {
                     Err(e) => {
                         // Stop this session's traffic, but keep the unloaded
                         // descriptors protected until the next restore.
-                        cancel.cancel();
+                        if let Some(a) = d.bench().active.borrow_mut().as_mut() {
+                            a.stop();
+                        }
                         d.alert_active(&format!("{e}，已停止等待隐藏卡，可再次继续工作台"));
                     }
                 }
             });
-        });
-    }
-
-    pub(in crate::ui) fn workspace_devices(&self, before: &Inventory) {
-        let (session, cancel, actions) = {
-            let active = self.bench().active.borrow();
-            let Some(a) = active.as_ref() else { return };
-            let old = a.plan.availability(before);
-            let actions = a
-                .plan
-                .availability(&self.inventory.borrow())
-                .into_iter()
-                .filter(|item| !old.contains(item))
-                .collect::<Vec<_>>();
-            (a.plan.session().clone(), a.cancel.clone(), actions)
-        };
-        if actions.is_empty() {
-            return;
-        }
-        let Some(d) = self.weak.upgrade() else { return };
-        glib::spawn_future_local(async move {
-            for action in actions {
-                if !d.bench().current(&cancel) {
-                    return;
-                }
-                if action_in_session(&d, &session, action, &cancel)
-                    .await
-                    .is_err()
-                    && d.bench().current(&cancel)
-                {
-                    d.alert_active("未能同步设备状态，目录仍按本机挂载状态显示");
-                    break;
-                }
-            }
         });
     }
 }
@@ -574,7 +567,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sky_harbor::navigation::Browser;
+    use sky_harbor::{devices::Inventory, navigation::Browser};
 
     fn pair() -> (Workbench, Id, Id) {
         let mut browser = Browser::default();
@@ -599,13 +592,36 @@ mod tests {
             plan,
             cancel: cancel.clone(),
             placeholder: None,
+            updates: DeviceUpdates::default(),
+            attaching: BTreeMap::new(),
         }));
         assert!(work.current(&cancel) && work.has_unloaded());
-        cancel.cancel();
+        work.active.borrow_mut().as_mut().unwrap().stop();
         assert!(!work.current(&cancel));
         assert!(work.has_unloaded());
         assert!(work.retire(second).is_some());
         assert!(!work.has_unloaded());
+    }
+
+    #[test]
+    fn retiring_or_replacing_a_plan_cancels_its_pending_bindings() {
+        let (work, first, second) = pair();
+        let saved = work.saved.borrow().as_deref().unwrap().clone();
+        let one = Rc::new(Control::default());
+        let two = Rc::new(Control::default());
+        let owner = Rc::new(Control::default());
+        work.active.replace(Some(Active {
+            plan: Restore::new(saved, Session::random().unwrap()),
+            cancel: owner.clone(),
+            placeholder: None,
+            updates: DeviceUpdates::default(),
+            attaching: [(first, Rc::downgrade(&one)), (second, Rc::downgrade(&two))].into(),
+        }));
+        work.retire(first);
+        assert!(one.is_cancelled());
+        assert!(!two.is_cancelled() && work.current(&owner));
+        work.active.take();
+        assert!(two.is_cancelled() && owner.is_cancelled());
     }
 
     #[test]

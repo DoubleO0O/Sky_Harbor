@@ -156,7 +156,7 @@ impl Desktop {
         if before == *self.inventory.borrow() {
             return;
         }
-        self.workspace_devices(&before);
+        self.workspace_devices();
         let views: Vec<_> = self
             .browser
             .borrow()
