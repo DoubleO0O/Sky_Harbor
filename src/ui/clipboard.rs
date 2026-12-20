@@ -9,7 +9,7 @@ use gtk::{
 };
 use sky_harbor::{
     catalog::scan::{Item, Kind},
-    fs_ops::{Control, DirectoryId, Operation, Stamp},
+    fs_ops::{Control, EntryId, Operation},
     navigation::Target,
 };
 use std::{
@@ -75,11 +75,15 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    fn new(rows: Arc<[FileRow]>, operation: Operation) -> Option<Self> {
+    fn new(
+        rows: Arc<[FileRow]>,
+        operation: Operation,
+        rejected: impl FnOnce() + 'static,
+    ) -> Option<Self> {
         if rows.is_empty() || rows.len() > MAX_ITEMS || rows.iter().any(|r| r.trash.is_some()) {
             return None;
         }
-        let content = provider::new(rows.clone(), operation)?;
+        let content = provider::new(rows.clone(), operation, rejected)?;
         Some(Self {
             content,
             rows,
@@ -240,7 +244,13 @@ impl Desktop {
             } else {
                 Operation::Copy
             };
-            let Some(offer) = Offer::new(rows, op) else {
+            let rejected = d.action(move |d| {
+                d.alert(
+                    id,
+                    "剪贴板中的文件已变化或无法核对，未交出路径。请重新选择并复制",
+                )
+            });
+            let Some(offer) = Offer::new(rows, op, rejected) else {
                 d.alert(id, "文件列表过长，请分批复制");
                 return;
             };
@@ -306,7 +316,7 @@ impl Desktop {
         incoming: Incoming,
         op: Operation,
         copy_labels: bool,
-        child: Option<(PathBuf, Stamp)>,
+        child: Option<(PathBuf, EntryId)>,
     ) {
         let id = dest.target.window;
         let count = match &incoming {
@@ -322,12 +332,10 @@ impl Desktop {
         self.worker(
             move || {
                 dest.id.verify(&dest.path).map_err(|e| e.to_string())?;
-                if let Some((path, stamp)) = child {
-                    let id = DirectoryId::read(&path).map_err(|e| e.to_string())?;
-                    if Stamp::read(&path).ok() != Some(stamp) {
-                        return Err("拖放目标已变化".to_owned());
-                    }
-                    dest.id = id;
+                if let Some((path, expected)) = child {
+                    dest.id = expected
+                        .directory(&path)
+                        .map_err(|_| "拖放目标已变化或无法核对，未开始复制".to_owned())?;
                     dest.path = path;
                 }
                 let paths = match incoming {
@@ -459,7 +467,17 @@ impl Desktop {
             if !sel.is_selected(li.position()) {
                 sel.select_item(li.position(), true);
             }
-            let offer = Offer::new(super::listing::selected(&sel).into(), Operation::Copy)?;
+            let rejected = app.action(move |d| {
+                d.alert(
+                    t.window,
+                    "拖动的文件已变化或无法核对，未交出路径。请刷新后重新拖放",
+                )
+            });
+            let offer = Offer::new(
+                super::listing::selected(&sel).into(),
+                Operation::Copy,
+                rejected,
+            )?;
             // Claim only a real file drag. Otherwise the view's rubberband can
             // intercept the drop over a folder and route it to the parent.
             if !source.set_state(gtk::EventSequenceState::Claimed) {
@@ -506,7 +524,7 @@ impl Desktop {
                     return false;
                 };
                 let r = obj.borrow::<FileRow>();
-                (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.stamp))
+                (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.id()))
             } else {
                 None
             };

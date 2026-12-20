@@ -5,7 +5,7 @@ use super::{COPIED, FileRow, MAX_BYTES, URIS};
 use gtk::{gdk, gdk::subclass::prelude::*, gio, glib, prelude::*};
 use sky_harbor::fs_ops::{Control, Operation};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -62,6 +62,7 @@ struct Payload {
     formats: gdk::ContentFormats,
     files: glib::Value,
     encoded: gdk::ContentProvider,
+    rejected: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 mod imp {
@@ -107,6 +108,11 @@ mod imp {
                         glib::Error::new(gio::IOErrorEnum::NotSupported, "不支持此文件格式")
                     })?;
                 if !verify(data.rows.clone(), Control::default()).await {
+                    // Receivers may try several MIME types for a single drop.
+                    let notify = data.rejected.take();
+                    if let Some(notify) = notify {
+                        notify();
+                    }
                     return Err(glib::Error::new(
                         gio::IOErrorEnum::Cancelled,
                         "文件选择已变化或无法核对",
@@ -128,7 +134,11 @@ glib::wrapper! {
     pub struct Provider(ObjectSubclass<imp::Provider>) @extends gdk::ContentProvider;
 }
 
-pub(super) fn new(rows: Arc<[FileRow]>, op: Operation) -> Option<gdk::ContentProvider> {
+pub(super) fn new(
+    rows: Arc<[FileRow]>,
+    op: Operation,
+    rejected: impl FnOnce() + 'static,
+) -> Option<gdk::ContentProvider> {
     let mut files = Vec::with_capacity(rows.len());
     let mut list = String::new();
     let mut action = String::from(if op == Operation::Copy { "copy" } else { "cut" });
@@ -163,6 +173,7 @@ pub(super) fn new(rows: Arc<[FileRow]>, op: Operation) -> Option<gdk::ContentPro
         formats: gdk::ContentFormats::new(&mime_types),
         files: gdk::FileList::from_array(&files).to_value(),
         encoded,
+        rejected: RefCell::new(Some(Box::new(rejected))),
     };
     let provider: Provider = glib::Object::new();
     provider.imp().payload.set(Rc::new(data)).ok()?;

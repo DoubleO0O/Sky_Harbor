@@ -2,7 +2,7 @@
 //! A path replaced after validation cannot redirect staging or its cleanup.
 use super::{Failure, Stamp, child, sync_directory};
 use rustix::fs::{
-    AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags, mkdirat, openat2, statx, unlinkat,
+    AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags, mkdirat, openat, openat2, statx, unlinkat,
 };
 use std::{
     fs::{self, File},
@@ -112,6 +112,23 @@ impl EntryId {
 
     pub fn verify(self, path: &Path) -> io::Result<()> {
         self.inspect(path, |_| Ok(()))
+    }
+
+    /// A folder row may have been observed in a nested search result. Take
+    /// the destination identity and its metadata from the very same handle.
+    pub fn directory(self, path: &Path) -> io::Result<DirectoryId> {
+        self.inspect(path, |pinned| {
+            let target = File::from(openat(
+                CWD,
+                pinned,
+                DIR_FLAGS | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?);
+            if Stamp::from_metadata(&target.metadata()?) != self.stamp {
+                return Err(io::Error::other(Failure::Changed));
+            }
+            DirectoryId::from_fd(&target)
+        })
     }
 
     pub fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {

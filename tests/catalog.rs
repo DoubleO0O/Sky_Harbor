@@ -563,6 +563,39 @@ fn a_later_root_edit_cannot_reuse_the_publication_receipt() {
 }
 
 #[test]
+fn a_folder_drop_uses_the_original_search_parent_and_never_follows_links() {
+    let d = tempdir().unwrap();
+    let parent = d.path().join("nested");
+    let kept = d.path().join("previous");
+    let folder = parent.join("drop");
+    fs::create_dir_all(&folder).unwrap();
+    let row = Item::read(folder.clone(), &Catalog::default().lookup()).unwrap();
+    let observed = row.id();
+    let target = DirectoryId::read(&folder).unwrap();
+    assert_eq!(observed.directory(&folder).unwrap(), target);
+    fs::rename(&parent, &kept).unwrap();
+    // The old path still resolves to the exact same directory and stamp.
+    symlink(&kept, &parent).unwrap();
+    assert_eq!(
+        sky_harbor::fs_ops::Stamp::read(&folder).unwrap(),
+        observed.stamp
+    );
+    assert!(observed.directory(&folder).is_err());
+    fs::remove_file(&parent).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&folder).unwrap();
+    assert!(observed.directory(&folder).is_err());
+    let fresh = EntryId::read(&folder).unwrap();
+    assert_ne!(fresh.directory(&folder).unwrap(), target);
+    let alias = parent.join("alias");
+    symlink("drop", &alias).unwrap();
+    assert!(EntryId::read(&alias).unwrap().directory(&alias).is_err());
+    let plain = parent.join("file");
+    fs::write(&plain, b"plain").unwrap();
+    assert!(EntryId::read(&plain).unwrap().directory(&plain).is_err());
+}
+
+#[test]
 fn search_results_keep_the_actual_parent_even_for_two_links_to_the_same_file() {
     let root = tempdir().unwrap();
     let first = root.path().join("one");
