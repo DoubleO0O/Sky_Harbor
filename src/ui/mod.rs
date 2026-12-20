@@ -79,6 +79,7 @@ struct Desktop {
     trash: Trash,
     queue: RefCell<activity::Queue>,
     clipboard: RefCell<Option<clipboard::Offer>>,
+    clipboard_requests: clipboard::Requests,
     drag: RefCell<Option<clipboard::Offer>>,
     thumbnails: RefCell<thumbnails::Pool>,
     ready: Cell<bool>,
@@ -122,6 +123,7 @@ pub fn run() -> glib::ExitCode {
         trash: Trash::in_data_dir(&data),
         queue: RefCell::default(),
         clipboard: RefCell::default(),
+        clipboard_requests: clipboard::Requests::default(),
         drag: RefCell::default(),
         thumbnails: RefCell::default(),
         ready: Cell::new(false),
@@ -258,8 +260,13 @@ impl Desktop {
         if let Some(display) = gtk::gdk::Display::default() {
             accent::install(&display);
             let weak = self.weak.clone();
-            display.clipboard().connect_changed(move |_| {
+            display.clipboard().connect_changed(move |clipboard| {
                 if let Some(d) = weak.upgrade() {
+                    d.clipboard_requests.invalidate();
+                    d.clipboard.borrow_mut().take_if(|offer| {
+                        !clipboard.is_local()
+                            || clipboard.content().as_ref() != Some(&offer.content)
+                    });
                     d.dismiss_clipboard_hints();
                 }
             });

@@ -1,18 +1,25 @@
 //! Copy-only DnD and URI-based clipboard interop. External applications
 //! cannot instruct Harbor to delete arbitrary source files silently.
+mod provider;
 use super::{Desktop, Id, argument, commands::Folder, listing::FileRow, widgets::*};
 use gtk::{
     gdk::{self, ContentProvider},
-    gio, glib,
+    glib,
     prelude::*,
 };
 use sky_harbor::{
     catalog::scan::{Item, Kind},
-    fs_ops::{DirectoryId, Operation, Stamp},
+    fs_ops::{Control, DirectoryId, Operation, Stamp},
     navigation::Target,
 };
 use std::{
-    cell::RefCell, collections::BTreeSet, ffi::OsStr, path::PathBuf, rc::Rc, time::Duration,
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
 };
 
 const COPIED: &str = "x-special/gnome-copied-files";
@@ -62,40 +69,17 @@ enum Incoming {
 }
 
 pub(super) struct Offer {
-    content: ContentProvider,
-    rows: Vec<FileRow>,
+    pub(super) content: ContentProvider,
+    rows: Arc<[FileRow]>,
     operation: Operation,
 }
+
 impl Offer {
-    fn new(rows: Vec<FileRow>, operation: Operation) -> Option<Self> {
+    fn new(rows: Arc<[FileRow]>, operation: Operation) -> Option<Self> {
         if rows.is_empty() || rows.len() > MAX_ITEMS || rows.iter().any(|r| r.trash.is_some()) {
             return None;
         }
-        let files: Vec<_> = rows
-            .iter()
-            .map(|row| gio::File::for_path(&row.item.path))
-            .collect();
-        let mut list = String::new();
-        let mut action = String::from(if operation == Operation::Copy {
-            "copy"
-        } else {
-            "cut"
-        });
-        for f in &files {
-            let uri = f.uri();
-            action.push('\n');
-            action.push_str(&uri);
-            list.push_str(&uri);
-            list.push_str("\r\n");
-            if list.len() > MAX_BYTES {
-                return None;
-            }
-        }
-        let content = ContentProvider::new_union(&[
-            ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()),
-            ContentProvider::for_bytes(COPIED, &glib::Bytes::from_owned(action.into_bytes())),
-            ContentProvider::for_bytes(URIS, &glib::Bytes::from_owned(list.into_bytes())),
-        ]);
+        let content = provider::new(rows.clone(), operation)?;
         Some(Self {
             content,
             rows,
@@ -103,6 +87,31 @@ impl Offer {
         })
     }
 }
+
+/// A later user request or change of clipboard owner supersedes any pending
+/// work, even when it comes from a different Harbor window.
+#[derive(Default)]
+pub(super) struct Requests {
+    generation: Cell<u64>,
+    checking: RefCell<Option<Control>>,
+}
+
+impl Requests {
+    pub(super) fn invalidate(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(task) = self.checking.take() {
+            task.cancel();
+        }
+    }
+
+    fn start(&self) -> Control {
+        self.invalidate();
+        let task = Control::default();
+        self.checking.replace(Some(task.clone()));
+        task
+    }
+}
+
 fn parse(mime: &str, bytes: &[u8]) -> Option<(Operation, Vec<PathBuf>)> {
     if bytes.len() > MAX_BYTES {
         return None;
@@ -173,38 +182,90 @@ async fn read(clipboard: &gdk::Clipboard) -> Option<(Operation, Vec<PathBuf>)> {
 
 impl Desktop {
     pub(super) fn copy(&self, id: Id, cut: bool) {
-        let rows = self.require_selection(id);
-        let count = rows.len();
-        if rows.is_empty() {
+        let Some(target) = self.target(id) else {
+            return;
+        };
+        let Some(pane) = self.pane_ui(id, target.pane) else {
+            return;
+        };
+        let Some(model) = pane.selection.borrow().clone() else {
+            return;
+        };
+        let count = model.selection().size();
+        if count == 0 {
+            self.alert(id, "请先选择文件或文件夹");
             return;
         }
-        let Some(w) = self.ui(id) else { return };
-        let Some(offer) = Offer::new(
-            rows,
-            if cut {
+        if count > MAX_ITEMS as u64 {
+            self.alert(id, "选中项过多，请分批复制");
+            return;
+        }
+        let rows: Arc<[FileRow]> = super::listing::selected(&model).into();
+        if rows.len() as u64 != count || rows.iter().any(|r| r.trash.is_some()) {
+            self.alert(id, "无法复制此选择，请先恢复回收站内容或重新选择");
+            return;
+        }
+        let generation = pane.serial.get();
+        let revision = pane.selection_revision.get();
+        let panel = Rc::downgrade(&pane);
+        let selection = model.downgrade();
+        let task = self.clipboard_requests.start();
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let valid = provider::verify(rows.clone(), task.clone()).await;
+            let Some(d) = weak.upgrade() else { return };
+            if task.is_cancelled() {
+                return;
+            }
+            d.clipboard_requests.checking.take();
+            let Some(w) = d.ui(id) else { return };
+            let same_list = panel.upgrade().is_some_and(|p| {
+                p.serial.get() == generation
+                    && p.selection_revision.get() == revision
+                    && d.pane_ui(id, target.pane)
+                        .is_some_and(|live| Rc::ptr_eq(&live, &p))
+                    && selection
+                        .upgrade()
+                        .is_some_and(|m| p.selection.borrow().as_ref() == Some(&m))
+            });
+            if !valid || !same_list || d.target(id) != Some(target) {
+                d.alert(
+                    id,
+                    "选中项已变化或无法核对，剪贴板保持原样。请刷新后重新选择",
+                );
+                return;
+            }
+            let op = if cut {
                 Operation::Move
             } else {
                 Operation::Copy
-            },
-        ) else {
-            self.alert(id, "无法复制此选择，请先恢复回收站内容或减少选中项");
-            return;
-        };
-        if w.win.clipboard().set_content(Some(&offer.content)).is_err() {
-            self.alert(id, "未能写入系统剪贴板");
-            return;
-        }
-        self.clipboard.replace(Some(offer));
-        let action = if cut { "移动" } else { "复制" };
-        self.clipboard_hint(
-            id,
-            &format!("剪贴板中有 {count} 项，按 Ctrl+V {action}到目标文件夹"),
-        )
+            };
+            let Some(offer) = Offer::new(rows, op) else {
+                d.alert(id, "文件列表过长，请分批复制");
+                return;
+            };
+            if w.win.clipboard().set_content(Some(&offer.content)).is_err() {
+                d.alert(id, "未能写入系统剪贴板");
+                return;
+            }
+            d.clipboard.replace(Some(offer));
+            let action = if cut { "移动" } else { "复制" };
+            d.clipboard_hint(
+                id,
+                &format!("剪贴板中有 {count} 项，按 Ctrl+V {action}到目标文件夹"),
+            )
+        });
     }
     pub(super) fn paste(&self, id: Id, copy_labels: bool) {
         let (Some(ui), Some(dest)) = (self.ui(id), self.folder(id)) else {
             return;
         };
+        if self.clipboard_requests.checking.borrow().is_some() {
+            self.alert(id, "正在核对所选文件，请稍后再粘贴");
+            return;
+        }
+        self.clipboard_requests.invalidate();
+        let request = self.clipboard_requests.generation.get();
         self.dismiss_clipboard_hints();
         let clipboard = ui.win.clipboard();
         let local = self
@@ -214,7 +275,7 @@ impl Desktop {
             .filter(|offer| {
                 clipboard.is_local() && clipboard.content().as_ref() == Some(&offer.content)
             })
-            .map(|o| (o.operation, o.rows.clone()));
+            .map(|o| (o.operation, o.rows.to_vec()));
         if let Some((operation, rows)) = local {
             if operation == Operation::Move {
                 self.clipboard.take();
@@ -228,6 +289,9 @@ impl Desktop {
         glib::spawn_future_local(async move {
             let result = glib::future_with_timeout(Duration::from_secs(4), read(&clipboard)).await;
             let Some(d) = weak.upgrade() else { return };
+            if d.clipboard_requests.generation.get() != request || d.ui(id).is_none() {
+                return;
+            }
             match result {
                 Ok(Some((op, paths))) => {
                     d.receive(dest, Incoming::Paths(paths), op, copy_labels, None)
@@ -395,7 +459,7 @@ impl Desktop {
             if !sel.is_selected(li.position()) {
                 sel.select_item(li.position(), true);
             }
-            let offer = Offer::new(super::listing::selected(&sel), Operation::Copy)?;
+            let offer = Offer::new(super::listing::selected(&sel).into(), Operation::Copy)?;
             // Claim only a real file drag. Otherwise the view's rubberband can
             // intercept the drop over a folder and route it to the parent.
             if !source.set_state(gtk::EventSequenceState::Claimed) {
@@ -452,7 +516,7 @@ impl Desktop {
                     .borrow()
                     .as_ref()
                     .filter(|o| o.content == drag.content())
-                    .map(|o| o.rows.clone())
+                    .map(|o| o.rows.to_vec())
                 else {
                     app.alert(id, "拖放来源已变化");
                     return false;
@@ -485,6 +549,20 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn both_a_later_copy_and_an_owner_change_supersede_pending_work() {
+        let requests = Requests::default();
+        let copy = requests.start();
+        let first = requests.generation.get();
+        let cut = requests.start();
+        assert_ne!(requests.generation.get(), first);
+        assert!(copy.is_cancelled());
+        assert!(!cut.is_cancelled());
+        requests.invalidate();
+        assert!(cut.is_cancelled());
+        assert!(requests.checking.borrow().is_none());
+    }
     #[test]
     fn a_moving_row_or_small_pointer_jitter_cannot_start_a_file_drag() {
         let origin = (316.25, 210.5);
