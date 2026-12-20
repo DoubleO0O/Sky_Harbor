@@ -27,6 +27,7 @@ pub enum Job {
     },
     Trash {
         source: PathBuf,
+        parent: DirectoryId,
         stamp: Stamp,
     },
     Restore(Entry),
@@ -88,8 +89,12 @@ impl Job {
                 simple(path, stamp, false)
             }
             Self::Transfer { task, .. } => task.clone().with(policy).run_observed(cancel, progress),
-            Self::Trash { source, stamp } => {
-                let entry = trash.put(source, *stamp)?;
+            Self::Trash {
+                source,
+                parent,
+                stamp,
+            } => {
+                let entry = trash.put_from(source, *stamp, *parent)?;
                 simple(entry.payload, entry.payload_stamp, true)
             }
             Self::Restore(entry) => trash.restore(entry, policy, cancel),

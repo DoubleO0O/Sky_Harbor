@@ -9,6 +9,7 @@ fn transfer(src: &Path, dst: &Path, op: Operation, labels: bool) -> Job {
     Job::Transfer {
         task: Transfer::new(src, dst, op)
             .expect_source(Stamp::read(src).unwrap())
+            .expect_source_parent(DirectoryId::read(src.parent().unwrap()).unwrap())
             .expect_destination(DirectoryId::read(dst.parent().unwrap()).unwrap()),
         copy_labels: labels,
     }
@@ -36,6 +37,7 @@ fn outcomes_pin_each_published_item_instead_of_resolving_its_name_on_refresh() {
             transfer(&moving, &root.join("renamed"), Operation::Move, false),
             Job::Trash {
                 source: source.clone(),
+                parent: DirectoryId::read(source.parent().unwrap()).unwrap(),
                 stamp: Stamp::read(&source).unwrap(),
             },
         ],
@@ -152,6 +154,7 @@ fn queue_updates_tags_on_move_restore_and_only_opt_in_copy() {
     assert!(cat.tags(&c).is_empty());
     let r = run(vec![Job::Trash {
         source: b.clone(),
+        parent: DirectoryId::read(b.parent().unwrap()).unwrap(),
         stamp: Stamp::read(&b).unwrap(),
     }]);
     assert_eq!(r.completed, 1);
@@ -220,4 +223,61 @@ fn damaged_catalog_never_gets_overwritten_by_a_file_move() {
     assert_eq!((report.completed, report.warnings), (1, 1));
     assert_eq!(fs::read(&db).unwrap(), b"{broken");
     assert_eq!(fs::read(&b).unwrap(), b"keep");
+}
+
+#[test]
+fn queued_move_rejects_a_replaced_parent_even_when_the_same_inode_is_present() {
+    for retry in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let selected = path.join("selected");
+        let replacement = path.join("substitute");
+        let held = path.join("held");
+        let target = path.join("published");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let source = selected.join("file");
+        fs::write(&source, "kept").unwrap();
+        fs::hard_link(&source, replacement.join("file")).unwrap();
+        let original = Stamp::read(&source).unwrap();
+        let task = transfer(&source, &target, Operation::Move, false);
+        let swap = || {
+            fs::rename(&selected, &held).unwrap();
+            fs::rename(&replacement, &selected).unwrap();
+            assert_eq!(Stamp::read(&source).unwrap(), original);
+        };
+        if retry {
+            fs::write(&target, "occupied").unwrap();
+        } else {
+            swap();
+        }
+        let mut asked = false;
+        let report = jobs::run(
+            vec![task],
+            &Trash::in_data_dir(path),
+            &path.join("catalog.json"),
+            &Control::default(),
+            |_| {},
+            |_| {
+                assert!(!asked);
+                asked = true;
+                swap();
+                Decision::KeepBoth
+            },
+        );
+        assert_eq!(asked, retry);
+        assert!(
+            matches!(report.records[0].result, Err(Failure::Changed)),
+            "{report:?}"
+        );
+        assert_eq!(report.failed, 1);
+        assert_eq!(fs::read(held.join("file")).unwrap(), b"kept");
+        assert_eq!(fs::read(&source).unwrap(), b"kept");
+        if retry {
+            assert_eq!(fs::read(&target).unwrap(), b"occupied");
+        } else {
+            assert!(!target.exists());
+        }
+        assert_eq!(fs::read_dir(path).unwrap().count(), 2 + usize::from(retry));
+    }
 }

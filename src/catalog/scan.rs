@@ -22,6 +22,8 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub path: PathBuf,
+    /// Identity of the actual containing directory, including its mount.
+    pub parent: DirectoryId,
     pub name: String,
     pub kind: Kind,
     pub stamp: Stamp,
@@ -33,9 +35,27 @@ pub use crate::path_text::display_name;
 
 impl Item {
     pub fn read(path: PathBuf, labels: &Lookup<'_>) -> io::Result<Self> {
-        Self::read_at(path.clone(), &path, labels)
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let pin = fs::File::from(openat2(
+            CWD,
+            dir,
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        let parent = DirectoryId::from_fd(&pin)?;
+        let entry = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())).join(name);
+        let item = Self::read_at(path.clone(), &entry, parent, labels)?;
+        parent.verify(dir).map_err(io::Error::other)?;
+        Ok(item)
     }
-    fn read_at(path: PathBuf, pinned: &Path, labels: &Lookup<'_>) -> io::Result<Self> {
+    fn read_at(
+        path: PathBuf,
+        pinned: &Path,
+        parent: DirectoryId,
+        labels: &Lookup<'_>,
+    ) -> io::Result<Self> {
         let meta = fs::symlink_metadata(pinned)?;
         let kind = if meta.is_symlink() {
             Kind::Symlink
@@ -50,6 +70,7 @@ impl Item {
         let tags = labels.tags_at(&path, pinned);
         Ok(Self {
             path,
+            parent,
             name,
             kind,
             stamp: Stamp::from_metadata(&meta),
@@ -182,7 +203,7 @@ pub fn scan(
             if !search.is_empty() && !display_name(&name).to_lowercase().contains(&search) {
                 continue;
             }
-            let Ok(item) = Item::read_at(dir.join(&name), &raw.path(), &labels) else {
+            let Ok(item) = Item::read_at(dir.join(&name), &raw.path(), identity, &labels) else {
                 stats.inaccessible += 1;
                 continue;
             };

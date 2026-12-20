@@ -20,6 +20,7 @@ pub struct Transfer {
     pub operation: Operation,
     pub collision: Collision,
     pub expected: Option<Stamp>,
+    pub expected_source_parent: Option<DirectoryId>,
     pub expected_destination: Option<DirectoryId>,
 }
 
@@ -117,6 +118,7 @@ impl Transfer {
             operation,
             collision: Collision::Ask,
             expected: None,
+            expected_source_parent: None,
             expected_destination: None,
         }
     }
@@ -126,6 +128,12 @@ impl Transfer {
     }
     pub fn expect_source(mut self, expected: Stamp) -> Self {
         self.expected = Some(expected);
+        self
+    }
+    /// Two directory entries can share every file attribute, including the
+    /// inode. Keep the directory observed at selection across queue retries.
+    pub fn expect_source_parent(mut self, parent: DirectoryId) -> Self {
+        self.expected_source_parent = Some(parent);
         self
     }
     pub fn expect_destination(mut self, expected: DirectoryId) -> Self {
@@ -160,7 +168,7 @@ impl Transfer {
         if !meta.is_file() && !meta.is_dir() && !meta.is_symlink() {
             return Err(Failure::Unsupported);
         }
-        let from = Parent::open(parent(&source)?, None)?;
+        let from = Parent::open(parent(&source)?, self.expected_source_parent)?;
         let to = Parent::open(destination_parent, self.expected_destination)?;
         let source = from.entry(&source)?;
         let requested = to.entry(&requested)?;

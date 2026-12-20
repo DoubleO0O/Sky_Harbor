@@ -1,9 +1,9 @@
 use sky_harbor::{
     catalog::{
         Catalog, CloudTarget, Color,
-        scan::{Filter, Kind, scan},
+        scan::{Filter, Item, Kind, scan},
     },
-    fs_ops::{Control, Failure, Operation, Outcome, Transfer},
+    fs_ops::{Control, DirectoryId, Failure, Operation, Outcome, Transfer},
 };
 use std::{fs, os::unix::fs::symlink, path::PathBuf};
 use tempfile::tempdir;
@@ -491,5 +491,43 @@ fn a_later_root_edit_cannot_reuse_the_publication_receipt() {
         assert!(c.published(&plan, &receipt, true).is_err());
         assert!(c.tags(&to).is_empty());
         assert_eq!(fs::read(&to).unwrap(), b"later");
+    }
+}
+
+#[test]
+fn search_results_keep_the_actual_parent_even_for_two_links_to_the_same_file() {
+    let root = tempdir().unwrap();
+    let first = root.path().join("one");
+    let second = root.path().join("two");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("test"), "preserved").unwrap();
+    fs::hard_link(first.join("test"), second.join("test")).unwrap();
+    let catalog = Catalog::default();
+    let mut rows = vec![];
+    scan(
+        root.path(),
+        &Filter {
+            recursive: true,
+            text: "test".into(),
+            ..Filter::default()
+        },
+        &catalog,
+        &Control::default(),
+        |items| {
+            rows.extend(items);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].stamp, rows[1].stamp);
+    assert_ne!(rows[0].parent, rows[1].parent);
+    for row in rows {
+        let directory = DirectoryId::read(row.path.parent().unwrap()).unwrap();
+        let single = Item::read(row.path.clone(), &catalog.lookup()).unwrap();
+        assert_eq!(row.parent, directory);
+        assert_eq!(single.parent, directory);
+        assert_eq!(single.stamp, row.stamp);
     }
 }

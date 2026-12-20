@@ -319,7 +319,6 @@ impl Desktop {
         }
         body.append(&name);
         let weak = self.weak.clone();
-        let guard = self.folder_at(id, t.pane).filter(|f| f.path == parent);
         ask(
             &ui,
             "重命名",
@@ -339,11 +338,10 @@ impl Desktop {
                 if dst == src {
                     return;
                 }
-                let mut task =
-                    Transfer::new(&src, dst, Operation::Move).expect_source(row.item.stamp);
-                if let Some(dest) = guard {
-                    task = task.expect_destination(dest.id)
-                }
+                let task = Transfer::new(&src, dst, Operation::Move)
+                    .expect_source(row.item.stamp)
+                    .expect_source_parent(row.item.parent)
+                    .expect_destination(row.item.parent);
                 d.submit(
                     t,
                     "重命名",
@@ -400,6 +398,7 @@ impl Desktop {
                         rows.into_iter()
                             .map(|r| Job::Trash {
                                 source: r.item.path,
+                                parent: r.item.parent,
                                 stamp: r.item.stamp,
                             })
                             .collect(),
@@ -443,6 +442,7 @@ impl Desktop {
                 let dst = fs_ops::child(&dest.path, name).ok()?;
                 let task = Transfer::new(r.item.path, dst, op)
                     .expect_source(r.item.stamp)
+                    .expect_source_parent(r.item.parent)
                     .expect_destination(dest.id);
                 Some(Job::Transfer { task, copy_labels })
             })

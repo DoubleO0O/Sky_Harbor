@@ -74,6 +74,115 @@ fn missing_parent_and_swapped_payload_refuse_restore() {
     ));
     assert!(!source.exists());
 }
+
+#[test]
+fn queued_restore_keeps_the_parent_observed_when_trashing() {
+    let d = tempdir().unwrap();
+    let trash = Trash::in_data_dir(&d.path().join("data"));
+    let folder = d.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("report");
+    fs::write(&source, b"saved").unwrap();
+    let entry = trash.put(&source, Stamp::read(&source).unwrap()).unwrap();
+    fs::rename(&folder, d.path().join("parked")).unwrap();
+    fs::create_dir(&folder).unwrap();
+
+    let result = trash.restore(&entry, Collision::Ask, &Control::default());
+    assert!(matches!(result, Err(Failure::Changed)), "{result:?}");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&entry.payload).unwrap(), b"saved");
+    assert_eq!(trash.entries().unwrap().len(), 1);
+}
+
+#[test]
+fn queued_trash_refuses_a_hard_link_in_a_replacement_parent() {
+    let d = tempdir().unwrap();
+    let trash = Trash::in_data_dir(&d.path().join("data"));
+    let folder = d.path().join("folder");
+    let other = d.path().join("other");
+    let parked = d.path().join("parked");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&other).unwrap();
+    let source = folder.join("report");
+    fs::write(&source, b"saved").unwrap();
+    fs::hard_link(&source, other.join("report")).unwrap();
+    let parent = DirectoryId::read(&folder).unwrap();
+    let stamp = Stamp::read(&source).unwrap();
+    fs::rename(&folder, &parked).unwrap();
+    fs::rename(&other, &folder).unwrap();
+    assert_eq!(Stamp::read(&source).unwrap(), stamp);
+
+    assert!(matches!(
+        trash.put_from(&source, stamp, parent),
+        Err(Failure::Changed)
+    ));
+    assert!(!trash.root().exists());
+    assert_eq!(fs::read(&source).unwrap(), b"saved");
+    assert_eq!(fs::read(parked.join("report")).unwrap(), b"saved");
+
+    fs::rename(&folder, &other).unwrap();
+    fs::rename(&parked, &folder).unwrap();
+    let entry = trash.put_from(&source, stamp, parent).unwrap();
+    assert!(!source.exists());
+    assert_eq!(fs::read(&entry.payload).unwrap(), b"saved");
+    assert_eq!(fs::read(other.join("report")).unwrap(), b"saved");
+}
+
+#[test]
+fn restore_conflict_retry_rejects_a_new_folder_at_the_same_path() {
+    use sky_harbor::jobs::{self, Decision, Job};
+
+    let d = tempdir().unwrap();
+    let trash = Trash::in_data_dir(&d.path().join("data"));
+    let folder = d.path().join("folder");
+    let parked = d.path().join("parked");
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("report");
+    fs::write(&source, b"saved").unwrap();
+    trash.put(&source, Stamp::read(&source).unwrap()).unwrap();
+    let entry = trash.entries().unwrap().pop().unwrap();
+    fs::write(&source, b"occupied").unwrap();
+    let report = jobs::run(
+        vec![Job::Restore(entry.clone())],
+        &trash,
+        &d.path().join("catalog.json"),
+        &Control::default(),
+        |_| {},
+        |conflict| {
+            assert_eq!(conflict.requested, source);
+            fs::rename(&folder, &parked).unwrap();
+            fs::create_dir(&folder).unwrap();
+            Decision::KeepBoth
+        },
+    );
+    assert!(matches!(report.records[0].result, Err(Failure::Changed)));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(fs::read(parked.join("report")).unwrap(), b"occupied");
+    assert_eq!(fs::read(&entry.payload).unwrap(), b"saved");
+    assert_eq!(trash.entries().unwrap().len(), 1);
+}
+
+#[test]
+fn a_missing_parent_at_listing_cannot_be_claimed_later_by_name() {
+    let d = tempdir().unwrap();
+    let trash = Trash::in_data_dir(&d.path().join("data"));
+    let folder = d.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("report");
+    fs::write(&source, b"saved").unwrap();
+    trash.put(&source, Stamp::read(&source).unwrap()).unwrap();
+    fs::rename(&folder, d.path().join("parked")).unwrap();
+    let entry = trash.entries().unwrap().pop().unwrap();
+    assert_eq!(entry.original, source);
+    fs::create_dir(&folder).unwrap();
+
+    let result = trash.restore(&entry, Collision::Ask, &Control::default());
+    assert!(result.is_err(), "{result:?}");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&entry.payload).unwrap(), b"saved");
+    assert_eq!(trash.entries().unwrap().len(), 1);
+}
+
 #[test]
 fn batch_does_not_collapse_partial_success() {
     let d = tempdir().unwrap();

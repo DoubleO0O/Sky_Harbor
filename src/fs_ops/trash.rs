@@ -32,6 +32,9 @@ pub struct Entry {
     pub(crate) payload_stamp: Stamp,
     info_directory: DirectoryId,
     files_directory: DirectoryId,
+    // The FreeDesktop record contains a path, not a persistent directory ID.
+    // Keep an unavailable entry visible without authorizing a future namesake.
+    original_directory: Option<DirectoryId>,
 }
 
 fn private_dir(path: &Path) -> Result<(), Failure> {
@@ -110,7 +113,30 @@ impl Trash {
 
     pub fn put(&self, path: &Path, expected: Stamp) -> Result<Entry, Failure> {
         let source = absolute_entry(path)?;
-        expected.verify(&source)?;
+        let source_parent = DirectoryId::read(parent(&source)?)?;
+        self.put_resolved(source, expected, source_parent)
+    }
+
+    /// Reject a replaced source parent even if a hard link to the same inode
+    /// is now visible at the requested path.
+    pub fn put_from(
+        &self,
+        path: &Path,
+        expected: Stamp,
+        source_parent: DirectoryId,
+    ) -> Result<Entry, Failure> {
+        self.put_resolved(absolute_entry(path)?, expected, source_parent)
+    }
+
+    fn put_resolved(
+        &self,
+        source: PathBuf,
+        expected: Stamp,
+        source_parent: DirectoryId,
+    ) -> Result<Entry, Failure> {
+        let origin = Parent::open(parent(&source)?, Some(source_parent))?;
+        let pinned_source = origin.entry(&source)?;
+        expected.verify(&pinned_source)?;
         if self.root.starts_with(&source) || source.starts_with(&self.root) {
             return Err(Failure::TrashUnavailable);
         }
@@ -122,8 +148,6 @@ impl Trash {
         {
             return Err(Failure::TrashUnavailable);
         }
-        let origin = Parent::open(parent(&source)?, None)?;
-        let pinned_source = origin.entry(&source)?;
         let metadata = Parent::open(&info, None)?;
         let objects = Parent::open(&files, None)?;
         expected.verify(&pinned_source)?;
@@ -169,6 +193,7 @@ impl Trash {
             let item = self.parse(&metadata_path, &files)?;
             if item.info_stamp != written
                 || item.original != source
+                || item.original_directory != Some(source_parent)
                 || !item.payload_stamp.same_after_rename(expected)
             {
                 return Err(Failure::Changed);
@@ -229,6 +254,7 @@ impl Trash {
         if original.starts_with(&self.root) {
             return Err(Failure::InvalidName);
         }
+        let original_directory = DirectoryId::read(parent(&original)?).ok();
         let name = path.file_stem().ok_or(Failure::InvalidName)?;
         let payload = super::child(files, name)?;
         let payload_stamp = Stamp::read(&payload)?;
@@ -244,6 +270,7 @@ impl Trash {
             payload_stamp,
             info_directory,
             files_directory,
+            original_directory,
         })
     }
 
@@ -275,12 +302,14 @@ impl Trash {
             return Err(Failure::TrashUnavailable);
         }
         control.check()?;
+        let target = entry.original_directory.ok_or(Failure::Changed)?;
         let metadata = Parent::open(parent(&entry.info)?, Some(entry.info_directory))?;
         let objects = Parent::open(parent(&entry.payload)?, Some(entry.files_directory))?;
         let pinned_info = metadata.entry(&entry.info)?;
         entry.info_stamp.verify(&pinned_info)?;
         let fresh = self.parse(&entry.info, &self.root.join("files"))?;
         if fresh.original != entry.original
+            || fresh.original_directory != Some(target)
             || fresh.payload != entry.payload
             || fresh.payload_stamp != entry.payload_stamp
             || fresh.info_stamp != entry.info_stamp
@@ -296,11 +325,11 @@ impl Trash {
         {
             return Err(Failure::TrashUnavailable);
         }
-        let target = DirectoryId::read(folder)?;
         metadata.verify()?;
         objects.verify()?;
         let outcome = Transfer::new(&entry.payload, &entry.original, Operation::Move)
             .expect_source(entry.payload_stamp)
+            .expect_source_parent(entry.files_directory)
             .expect_destination(target)
             .with(collision)
             .run(control)?;
