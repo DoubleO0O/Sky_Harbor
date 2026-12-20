@@ -1,4 +1,6 @@
+mod discovery;
 use super::{Desktop, Id, pane::PaneUi, widgets::*};
+pub(super) use discovery::Discovery;
 use gtk::{
     gio,
     glib::{self, UserDirectory as Dir},
@@ -12,7 +14,6 @@ use sky_harbor::{
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 
 pub(super) struct Shortcut {
@@ -108,16 +109,7 @@ fn drive_name(v: &Volume) -> String {
 impl Desktop {
     pub(super) fn watch_devices(&self) {
         let monitor = gio::VolumeMonitor::get();
-        let on_change = || {
-            self.action(|d| {
-                let weak = d.weak.clone();
-                glib::timeout_add_local_once(Duration::from_millis(200), move || {
-                    if let Some(app) = weak.upgrade() {
-                        app.refresh_devices()
-                    }
-                });
-            })
-        };
+        let on_change = || self.action(Self::refresh_devices);
         let cb = on_change();
         monitor.connect_drive_connected(move |_, _| cb());
         let cb = on_change();
@@ -130,33 +122,18 @@ impl Desktop {
         monitor.connect_mount_added(move |_, _| cb());
         let cb = on_change();
         monitor.connect_mount_removed(move |_, _| cb());
+        let cb = on_change();
+        monitor.connect_mount_changed(move |_, _| cb());
         self.monitor.replace(Some(monitor));
-    }
-    pub(super) fn refresh_devices(&self) {
-        if self.discovering.replace(true) {
-            self.discover_again.set(true);
-            return;
-        }
-        self.worker(Inventory::discover, |d, res| {
-            d.discovering.set(false);
-            match res {
-                Ok(inv) => d.install_inventory(inv),
-                Err(_) => {
-                    d.install_inventory(Inventory::default());
-                    d.alert_active("无法获取设备列表，外部卷已暂停访问")
-                }
-            }
-            if d.discover_again.replace(false) {
-                d.refresh_devices()
-            }
-        })
     }
     fn install_inventory(&self, inv: Inventory) {
         let before = self.inventory.replace(inv);
         if before == *self.inventory.borrow() {
             return;
         }
-        self.workspace_devices();
+        if self.inventory.borrow().available() {
+            self.workspace_devices();
+        }
         let views: Vec<_> = self
             .browser
             .borrow()
@@ -199,9 +176,38 @@ impl Desktop {
         }
     }
     fn drive(&self, id: Id, v: &Volume, eject: bool) {
-        if !eject && let Some(root) = &v.mount {
-            let place = self.inventory.borrow().folder(root);
-            self.visit(id, place);
+        let (Some(ui), Some(d)) = (self.ui(id), self.weak.upgrade()) else {
+            return;
+        };
+        if self.discovery.operating.borrow().contains(&v.drive) {
+            self.alert(id, "此设备已有操作正在进行，请稍候");
+            return;
+        }
+        let ticket = ui.drive_request.get().wrapping_add(1);
+        ui.drive_request.set(ticket);
+        let window = Rc::downgrade(&ui);
+        let original = (self.target(id), self.active_place(id));
+        let still_here = move |app: &Desktop| {
+            window.upgrade().is_some_and(|ui| {
+                ui.drive_request.get() == ticket
+                    && app.ui(id).is_some_and(|current| Rc::ptr_eq(&current, &ui))
+                    && original == (app.target(id), app.active_place(id))
+            })
+        };
+        if !eject && let Some(root) = v.mount.clone() {
+            let expected = v.clone();
+            glib::spawn_future_local(async move {
+                let verified = d.verify_devices().await;
+                if !still_here(&d) {
+                    return;
+                }
+                let place = d.inventory.borrow().confirmed_root(&expected, &root);
+                if verified && let Some(place) = place {
+                    d.visit(id, place);
+                } else {
+                    d.alert(id, "挂载点已变化或无法核对，请刷新后重试");
+                }
+            });
             return;
         }
         if !v.removable {
@@ -216,8 +222,10 @@ impl Desktop {
             return;
         }
         let expected = v.clone();
-        let expected_uuid = v.uuid.clone();
-        let original = (self.target(id), self.active_place(id));
+        self.discovery
+            .operating
+            .borrow_mut()
+            .insert(v.drive.clone());
         self.alert(
             id,
             if eject {
@@ -226,40 +234,44 @@ impl Desktop {
                 "正在挂载…"
             },
         );
-        self.worker(
-            move || {
-                let result =
-                    devices::operate(&expected, if eject { Action::Eject } else { Action::Mount });
-                (result, Inventory::discover())
-            },
-            move |d, (result, inv)| {
-                if let Ok(inv) = inv {
-                    d.install_inventory(inv)
-                }
-                match result {
-                    Ok(DeviceResult::Mounted(path)) => {
-                        let place = d.inventory.borrow().folder(&path);
-                        if d.inventory.borrow().online(&place)
-                            && matches!(
-                                &place,
-                                Place::Directory { volume: Some(v), .. }
-                                if Some(&v.uuid) == expected_uuid.as_ref() && v.root == path
-                            )
-                        {
-                            d.alert(id, "已挂载设备");
-                            if original == (d.target(id), d.active_place(id)) {
-                                d.visit(id, place)
-                            }
-                        } else {
-                            d.alert(id, "尚未确认挂载点，请刷新设备")
+        let owner = Rc::downgrade(&ui);
+        let guard = self.app.hold();
+        glib::spawn_future_local(async move {
+            let op = if eject { Action::Eject } else { Action::Mount };
+            let device = expected.clone();
+            let result = gio::spawn_blocking(move || devices::operate(&device, op)).await;
+            let confirmed = d.verify_devices().await;
+            d.discovery.operating.borrow_mut().remove(&expected.drive);
+            if !owner
+                .upgrade()
+                .is_some_and(|ui| d.ui(id).is_some_and(|w| Rc::ptr_eq(&w, &ui)))
+            {
+                return;
+            }
+            match result {
+                Ok(Ok(DeviceResult::Mounted(path))) => {
+                    let place = d.inventory.borrow().confirmed_root(&expected, &path);
+                    if confirmed && let Some(place) = place {
+                        d.alert(id, "已挂载设备");
+                        if still_here(&d) {
+                            d.visit(id, place)
                         }
+                    } else {
+                        d.alert(id, "尚未确认挂载点，请刷新设备")
                     }
-                    Ok(DeviceResult::SafeToRemove) => d.alert(id, "设备已安全移除"),
-                    Ok(DeviceResult::UnmountedOnly) => d.alert(id, "卷已卸载，未确认设备已断电"),
-                    Err(e) => d.alert(id, &e.to_string()),
                 }
-            },
-        );
+                Ok(Ok(DeviceResult::SafeToRemove | DeviceResult::UnmountedOnly))
+                    if !confirmed || !d.inventory.borrow().detached(&expected) =>
+                {
+                    d.alert(id, "无法确认设备已卸载，请核对挂载状态后再拔出");
+                }
+                Ok(Ok(DeviceResult::SafeToRemove)) => d.alert(id, "设备已安全移除"),
+                Ok(Ok(DeviceResult::UnmountedOnly)) => d.alert(id, "卷已卸载，未确认设备已断电"),
+                Ok(Err(e)) => d.alert(id, &e.to_string()),
+                Err(_) => d.alert(id, "设备任务意外停止，请检查设备状态"),
+            }
+            drop(guard);
+        });
     }
     fn eject(&self, id: Id, v: Volume) -> gtk::Button {
         tool(

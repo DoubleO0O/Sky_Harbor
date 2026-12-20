@@ -335,20 +335,22 @@ fn restore_checks_all_keys_before_loading_and_never_resurrects_closed_or_offline
             .update(&Id::random().unwrap(), &reply, &inv)
             .is_err()
     );
-    let changes = restore.update(&session, &reply, &inv).unwrap();
+    let staged = restore.stage_update(&session, &reply).unwrap();
+    assert!(staged.needs_mount_check(&restore, &inv));
+    let changes = staged.finish(&mut restore, &inv).unwrap();
     assert_eq!(changes.open.len(), 1);
     assert_eq!(changes.open[0].id, a);
     assert_eq!(changes.offline, vec![offline]);
-    assert!(
-        restore
-            .update(&session, &reply, &inv)
-            .unwrap()
-            .open
-            .is_empty()
-    );
+    // Neither a repeated visibility report for a loaded card nor an
+    // unchanged offline card should rescan the device list every poll.
+    let repeated = restore.stage_update(&session, &reply).unwrap();
+    assert!(!repeated.needs_mount_check(&restore, &inv));
+    assert!(repeated.finish(&mut restore, &inv).unwrap().open.is_empty());
     restore.closed(a);
     reply.cards[1].state = State::Visible;
-    let changes = restore.update(&session, &reply, &inv).unwrap();
+    let next = restore.stage_update(&session, &reply).unwrap();
+    assert!(next.needs_mount_check(&restore, &inv));
+    let changes = next.finish(&mut restore, &inv).unwrap();
     assert_eq!(changes.open.len(), 1);
     assert_eq!(changes.open[0].id, hidden);
 }
@@ -622,4 +624,63 @@ fn a_failed_pending_request_does_not_retire_hidden_cards() {
     out.status = Status::Completed;
     assert_eq!(plan.update(&session, &out, &inv).unwrap().close, [z]);
     assert!(!plan.has_unloaded());
+}
+
+#[test]
+fn mixed_reply_retires_only_validated_closes_before_the_mount_check() {
+    let mut browser = Browser::default();
+    let closed = browser.new_window(Place::folder("/first")).window;
+    let visible = browser.new_window(Place::folder("/next")).window;
+    let snapshot = Snapshot::capture(browser).unwrap();
+    let session = Id::random().unwrap();
+    let inv = Inventory::default();
+    let reply = Outcome {
+        status: Status::Completed,
+        cards: vec![
+            CardResult {
+                card: closed,
+                state: State::Closed,
+            },
+            CardResult {
+                card: visible,
+                state: State::Visible,
+            },
+        ],
+    };
+    for first in [true, false] {
+        for wait in ["successful", "failed", "closed_during_wait"] {
+            let mut plan = Restore::new(snapshot.clone(), session.clone());
+            let mut invalid = reply.clone();
+            invalid.cards.push(invalid.cards[0].clone());
+            assert!(plan.stage_update(&session, &invalid).is_err());
+            assert!(plan.stage_begin(&session, &invalid).is_err());
+            invalid.cards.truncate(1);
+            assert!(plan.stage_begin(&session, &invalid).is_err());
+            assert_eq!(plan.availability(&inv).len(), 2);
+            let staged = if first {
+                plan.stage_begin(&session, &reply)
+            } else {
+                plan.stage_update(&session, &reply)
+            }
+            .unwrap();
+            assert_eq!(staged.retired(), [closed]);
+            assert!(staged.needs_mount_check(&plan, &inv));
+            assert!(!plan.is_live(visible) && plan.has_unloaded());
+            assert!(matches!(&plan.availability(&inv)[..],
+                [Action::Availability { card, .. }] if *card == visible));
+            if wait == "failed" {
+                drop(staged);
+                assert!(!plan.is_live(visible) && plan.has_unloaded());
+                assert_eq!(plan.availability(&inv).len(), 1);
+                continue;
+            }
+            if wait == "closed_during_wait" {
+                plan.closed(visible);
+            }
+            let changes = staged.finish(&mut plan, &inv).unwrap();
+            assert_eq!(changes.close, [closed]);
+            assert_eq!(changes.open.len(), usize::from(wait == "successful"));
+            assert!(!plan.is_live(closed) && !plan.has_unloaded());
+        }
+    }
 }

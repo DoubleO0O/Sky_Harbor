@@ -52,6 +52,8 @@ impl Volume {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
     pub volumes: Vec<Volume>,
+    // A failed scan does not establish the absence of a covering volume.
+    unknown: bool,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +103,26 @@ fn useful(value: &Option<String>) -> Option<String> {
 }
 
 impl Inventory {
+    pub fn available(&self) -> bool {
+        !self.unknown
+    }
+
+    pub fn unavailable() -> Self {
+        Self {
+            unknown: true,
+            ..Self::default()
+        }
+    }
+
+    /// Do not infer a successful eject from a failed scan or a remount.
+    pub fn detached(&self, expected: &Volume) -> bool {
+        !self.unknown
+            && !self.volumes.iter().any(|v| {
+                (v.drive == expected.drive || (expected.uuid.is_some() && v.uuid == expected.uuid))
+                    && v.mount.is_some()
+            })
+    }
+
     pub fn discover() -> io::Result<Self> {
         let out=process::run(Command::new("/usr/bin/lsblk").env("LC_ALL","C").args(["--json","--bytes","--output",
             "NAME,PATH,TYPE,PKNAME,LABEL,UUID,FSTYPE,MOUNTPOINTS,MODEL,SIZE,TRAN,RM,RO,HOTPLUG,SERIAL"]),
@@ -235,7 +257,7 @@ impl Inventory {
         };
         // An old local tab must not silently switch to a newly mounted
         // volume covering that path, even when the tab had no UUID.
-        if self.folder(path) != *place {
+        if self.unknown || self.folder(path) != *place {
             return false;
         }
         let Some(v) = volume else { return true };
@@ -259,6 +281,31 @@ impl Inventory {
                 .count()
                 == 1
     }
+    /// Revalidate the clicked device or a completed mount against a fresh
+    /// inventory. A stale card must not navigate to a replacement filesystem.
+    pub fn confirmed_root(&self, expected: &Volume, root: &Path) -> Option<Place> {
+        if expected.mount.as_deref().is_some_and(|old| old != root) {
+            return None;
+        }
+        let mut matches = self.volumes.iter().filter(|v| v.mounted_at(root));
+        let current = matches.next()?;
+        if matches.next().is_some() || current.mount.as_deref() != Some(root) {
+            return None;
+        }
+        // The system root can be synthetic or have no filesystem UUID.
+        let system_root = root == Path::new("/")
+            && expected.mount.as_deref() == Some(root)
+            && expected.device == current.device
+            && expected.drive == current.drive
+            && expected.serial == current.serial
+            && expected.uuid == current.uuid;
+        if !system_root && !current.same_medium(expected) {
+            return None;
+        }
+        let place = self.folder(root);
+        self.online(&place).then_some(place)
+    }
+
     pub fn can_manage(&self, volume: &Volume) -> bool {
         self.manageable(volume).is_some()
     }

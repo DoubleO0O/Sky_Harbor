@@ -75,8 +75,7 @@ struct Desktop {
     manager: RefCell<Option<file_manager::Service>>,
     mirror: mirror::Bridge,
     activation: RefCell<Option<gio::ApplicationHoldGuard>>,
-    discovering: Cell<bool>,
-    discover_again: Cell<bool>,
+    discovery: home::Discovery,
     trash: Trash,
     queue: RefCell<activity::Queue>,
     clipboard: RefCell<Option<clipboard::Offer>>,
@@ -119,8 +118,7 @@ pub fn run() -> glib::ExitCode {
         manager: RefCell::default(),
         mirror: mirror::Bridge::new(),
         activation: RefCell::default(),
-        discovering: Cell::new(false),
-        discover_again: Cell::new(false),
+        discovery: home::Discovery::default(),
         trash: Trash::in_data_dir(&data),
         queue: RefCell::default(),
         clipboard: RefCell::default(),
@@ -276,19 +274,20 @@ impl Desktop {
         let session = self.session_path.clone();
         let workspace = self.workspace_path();
         let home = self.home.clone();
+        // Load saved state independently of removable device discovery.
+        self.watch_devices();
+        self.refresh_devices();
         self.worker(
             move || {
                 (
                     Browser::restore(&session),
                     Catalog::load(&path),
-                    Inventory::discover(),
                     home::shortcuts(&home),
                     Snapshot::load(&workspace),
                 )
             },
-            |app, (browser, catalog, volumes, common, workspace)| {
+            |app, (browser, catalog, common, workspace)| {
                 app.common.replace(common);
-                app.watch_devices();
                 if browser.is_err() || catalog.is_err() || workspace.is_err() {
                     app.boot_notice.replace(Some(
                         "本地状态损坏或版本不符，已保留原副本。请检查应用数据目录。".into(),
@@ -309,14 +308,7 @@ impl Desktop {
                 if let Ok(c) = catalog {
                     app.catalog.replace(c);
                 }
-                if let Ok(i) = volumes {
-                    app.inventory.replace(i);
-                } else {
-                    app.boot_notice
-                        .replace(Some("设备信息暂不可用，可继续访问主目录".into()));
-                }
-                app.ready.set(true);
-                app.route();
+                app.device_startup();
             },
         );
     }
@@ -373,7 +365,10 @@ impl Desktop {
             && matches!(req.mode, Mode::Select | Mode::Folders)
             && self.browser.borrow().mirror_locate;
         let first = self.browser.borrow().windows.is_empty();
-        let automatic = first && !req.new_window && self.browser.borrow().resume_on_launch;
+        let automatic = first
+            && !req.new_window
+            && self.browser.borrow().resume_on_launch
+            && self.inventory.borrow().available();
         let restore_workspace =
             automatic && loc.groups.is_empty() && missing == 0 && self.has_workspace();
         let mut changed = std::collections::BTreeSet::new();

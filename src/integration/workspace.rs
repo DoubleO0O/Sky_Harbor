@@ -145,6 +145,57 @@ pub struct Changes {
     pub close: Vec<u64>,
 }
 
+/// A fully validated reply. Terminal states are applied immediately,
+/// while opening visible cards can wait for an asynchronous device check.
+pub struct Staged {
+    session: Id,
+    snapshot: Id,
+    changes: Changes,
+    visible: Vec<u64>,
+}
+
+impl Staged {
+    pub fn retired(&self) -> &[u64] {
+        &self.changes.close
+    }
+
+    pub fn needs_mount_check(&self, plan: &Restore, inventory: &Inventory) -> bool {
+        self.visible.iter().any(|id| {
+            !plan.closed.contains(id)
+                && !plan.loaded.contains(id)
+                && plan.snapshot.browser.window(*id).is_some_and(|window| {
+                    window.panes.iter().any(|p| p.tab().place.path().is_some())
+                        && (plan.pending.get(id) != Some(&State::Offline)
+                            || online(window, inventory))
+                })
+        })
+    }
+
+    pub fn finish(self, plan: &mut Restore, inv: &Inventory) -> Result<Changes, Error> {
+        if self.session != plan.session || self.snapshot != plan.snapshot.id {
+            return Err(Error::Changed);
+        }
+        let mut result = self.changes;
+        for card in self.visible {
+            if plan.closed.contains(&card) {
+                continue;
+            }
+            let w = plan.snapshot.browser.window(card).ok_or(Error::Protocol)?;
+            if !online(w, inv) {
+                if plan.pending.insert(card, State::Offline) != Some(State::Offline) {
+                    result.offline.push(card);
+                }
+            } else {
+                plan.pending.insert(card, State::Visible);
+                if plan.loaded.insert(card) {
+                    result.open.push(w.clone());
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl Restore {
     pub fn new(snapshot: Snapshot, session: Id) -> Self {
         let closed = snapshot.retired.clone();
@@ -195,14 +246,17 @@ impl Restore {
         self.loaded.insert(card);
         Ok(())
     }
-    /// Initial replies must account for all requested cards. Only an explicit
-    /// partial result can omit some, which become missing, never visible.
     pub fn begin(
         &mut self,
         session: &Id,
         out: &Outcome,
         inv: &Inventory,
     ) -> Result<Changes, Error> {
+        self.stage_begin(session, out)?.finish(self, inv)
+    }
+    /// Initial replies must account for all requested cards. Only an explicit
+    /// partial result can omit some, which become missing, never visible.
+    pub fn stage_begin(&mut self, session: &Id, out: &Outcome) -> Result<Staged, Error> {
         if !self.pending.is_empty()
             || out.cards.is_empty()
             || out.cards.iter().any(|r| self.closed.contains(&r.card))
@@ -221,7 +275,7 @@ impl Restore {
                 });
             }
         }
-        self.update(session, &checked, inv)
+        self.stage_update(session, &checked)
     }
     pub fn closed(&mut self, card: u64) {
         self.pending.remove(&card);
@@ -234,6 +288,9 @@ impl Restore {
         out: &Outcome,
         inv: &Inventory,
     ) -> Result<Changes, Error> {
+        self.stage_update(session, out)?.finish(self, inv)
+    }
+    pub fn stage_update(&mut self, session: &Id, out: &Outcome) -> Result<Staged, Error> {
         if session != &self.session {
             return Err(Error::Changed);
         }
@@ -250,34 +307,35 @@ impl Restore {
             return Err(Error::Protocol);
         }
         let mut result = Changes::default();
+        let mut visible = vec![];
         for &CardResult { card, state } in &out.cards {
             if self.closed.contains(&card) {
                 continue;
             }
-            let before = self.pending.insert(card, state);
+            let before = self.pending.get(&card).copied();
             match state {
                 State::Visible => {
-                    let w = self.snapshot.browser.window(card).ok_or(Error::Protocol)?;
-                    if !online(w, inv) {
-                        if before != Some(State::Offline) {
-                            result.offline.push(card);
-                        }
-                        self.pending.insert(card, State::Offline);
-                    } else if self.loaded.insert(card) {
-                        result.open.push(w.clone())
-                    }
+                    visible.push(card);
+                    continue;
                 }
                 State::Closed => {
                     result.close.push(card);
                     self.closed(card);
+                    continue;
                 }
                 State::Offline if before != Some(state) => result.offline.push(card),
                 State::Missing if before != Some(state) => result.missing.push(card),
                 State::Offline | State::Missing => (),
                 State::Hidden => (),
             }
+            self.pending.insert(card, state);
         }
-        Ok(result)
+        Ok(Staged {
+            session: self.session.clone(),
+            snapshot: self.snapshot.id.clone(),
+            changes: result,
+            visible,
+        })
     }
     pub fn availability(&self, inv: &Inventory) -> Vec<Action> {
         self.snapshot

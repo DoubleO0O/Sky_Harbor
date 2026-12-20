@@ -70,6 +70,7 @@ pub(super) struct WindowUi {
     view: gtk::Button,
     split: gtk::Button,
     serial: Cell<u64>,
+    pub drive_request: Cell<u64>,
     clipboard_hint: Cell<bool>,
 }
 impl WindowUi {
@@ -323,6 +324,7 @@ impl Desktop {
             view,
             split,
             serial: Cell::new(0),
+            drive_request: Cell::new(0),
             clipboard_hint: Cell::new(false),
         });
         let weak = Rc::downgrade(&ui);

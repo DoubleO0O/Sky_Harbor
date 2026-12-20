@@ -24,6 +24,31 @@ fn usb_with_mounts(mounts: &[&str]) -> Inventory {
 }
 
 #[test]
+fn stale_drive_cards_never_open_a_changed_mount_or_medium() {
+    let root = Path::new("/mnt");
+    let old = usb_with_mounts(&["/mnt"]);
+    let card = &old.volumes[0];
+    let unmounted = usb_with_mounts(&[]);
+    let mounted = Some(old.folder(root));
+    assert_eq!(old.confirmed_root(card, root), mounted);
+    assert_eq!(old.confirmed_root(&unmounted.volumes[0], root), mounted);
+    assert!(unmounted.confirmed_root(card, root).is_none());
+    let moved = usb_with_mounts(&["/new"]);
+    assert!(moved.confirmed_root(card, Path::new("/new")).is_none());
+    let mut replaced = old.clone();
+    replaced.volumes[0].serial = Some("different".into());
+    assert!(replaced.confirmed_root(card, root).is_none());
+    let mut stacked = old.clone();
+    stacked.volumes.push(replaced.volumes.remove(0));
+    assert!(stacked.confirmed_root(card, root).is_none());
+    let local = sample("other");
+    assert_eq!(
+        local.confirmed_root(&local.volumes[0], Path::new("/")),
+        Some(Place::folder("/"))
+    );
+}
+
+#[test]
 fn every_mount_of_one_volume_guards_its_own_tabs() {
     let roots = ["/mnt", "/run/media/test/收藏", "/mnt/archive", "/mnt"];
     let inv = usb_with_mounts(&roots);
@@ -254,4 +279,24 @@ fn a_hotplug_bus_is_not_enough_to_manage_a_system_drive() {
     list.volumes[1].uuid = None;
     assert!(!list.can_manage(&list.volumes[1]));
     assert!(!list.online(&list.folder("/run/media/test/收藏")));
+}
+
+#[test]
+fn unknown_mounts_cannot_reactivate_a_covered_tab_or_confirm_an_eject() {
+    let local = Place::folder("/mnt/note");
+    let mounted = usb_with_mounts(&["/mnt"]);
+    let external = mounted.folder("/mnt/note");
+    let unavailable = Inventory::unavailable();
+    let card = &mounted.volumes[0];
+    for scan in [&mounted, &unavailable, &mounted] {
+        assert!(!scan.online(&local));
+        assert!(!scan.detached(card));
+    }
+    assert!(!unavailable.online(&external));
+    assert!(unavailable.online(&Place::Home));
+    assert!(usb_with_mounts(&[]).detached(card));
+    assert!(!usb_with_mounts(&["/elsewhere"]).detached(card));
+    let mut other_node = usb_with_mounts(&["/different"]);
+    other_node.volumes[0].drive = "/dev/sdc".into();
+    assert!(!other_node.detached(card));
 }

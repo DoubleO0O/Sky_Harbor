@@ -351,10 +351,8 @@ impl Desktop {
                 let session = conn.session().clone();
                 let updates = DeviceUpdates::from_request(&action)?;
                 let out = send(conn, action, &run).await?;
-                if d.queue.borrow().busy()
-                    || vacant.as_ref().is_some_and(|home| !d.unchanged_home(home))
-                    || !d.bench().matches_restore(&saved, &known)
-                {
+                live(&run)?;
+                if !d.bench().matches_restore(&saved, &known) {
                     return Err(Error::Changed);
                 }
                 let mut plan = Restore::new((*saved).clone(), session.clone());
@@ -364,7 +362,26 @@ impl Desktop {
                     }
                     plan.reuse_live(card)?;
                 }
-                let changes = plan.begin(&session, &out, &d.inventory.borrow())?;
+                // Persist authoritative closes before waiting on the device
+                // check. Only a fully validated frame can retire a descriptor.
+                let staged = plan.stage_begin(&session, &out)?;
+                for &card in staged.retired() {
+                    d.retire_card(card);
+                }
+                let expected = d.bench().saved.borrow().clone().ok_or(Error::Changed)?;
+                let links = d.bench().links.borrow().clone();
+                if !d.verify_devices().await {
+                    return Err(Error::Changed);
+                }
+                live(&run)?;
+                if d.queue.borrow().busy()
+                    || vacant.as_ref().is_some_and(|home| !d.unchanged_home(home))
+                    || !d.bench().matches_restore(&expected, &links)
+                    || links.keys().any(|card| !d.live_link(*card))
+                {
+                    return Err(Error::Changed);
+                }
+                let changes = staged.finish(&mut plan, &d.inventory.borrow())?;
                 Ok((plan, changes, updates))
             }
             .await;
@@ -416,11 +433,6 @@ impl Desktop {
             return;
         }
         let closed = changes.close.len();
-        for id in changes.close {
-            // A peer may retire a descriptor, never close a local window or
-            // interrupt an in-progress operation on the user's behalf.
-            self.retire_card(id);
-        }
         if !changes.open.is_empty() {
             let home = self
                 .bench()
@@ -533,18 +545,37 @@ impl Desktop {
                 (a.plan.session().clone(), a.plan.pending_action())
             };
             glib::spawn_future_local(async move {
-                let result = action_in_session(&d, &session, action, &cancel).await;
+                let result = async {
+                    let out = action_in_session(&d, &session, action, &cancel).await?;
+                    if !d.bench().current(&cancel) {
+                        return Err(Error::Cancelled);
+                    }
+                    let (staged, check_mounts) = {
+                        let mut active = d.bench().active.borrow_mut();
+                        let a = active.as_mut().ok_or(Error::Cancelled)?;
+                        let staged = a.plan.stage_update(&session, &out)?;
+                        let check = staged.needs_mount_check(&a.plan, &d.inventory.borrow());
+                        (staged, check)
+                    };
+                    // Retiring a descriptor cancels its requests, never the
+                    // user's local window or any file operations in it.
+                    for &card in staged.retired() {
+                        d.retire_card(card);
+                    }
+                    if check_mounts && !d.verify_devices().await {
+                        return Err(Error::Changed);
+                    }
+                    if !d.bench().current(&cancel) {
+                        return Err(Error::Cancelled);
+                    }
+                    let mut active = d.bench().active.borrow_mut();
+                    let a = active.as_mut().ok_or(Error::Cancelled)?;
+                    staged.finish(&mut a.plan, &d.inventory.borrow())
+                }
+                .await;
                 if !d.bench().current(&cancel) {
                     return;
                 }
-                let result = result.and_then(|out| {
-                    let mut active = d.bench().active.borrow_mut();
-                    active.as_mut().ok_or(Error::Cancelled)?.plan.update(
-                        &session,
-                        &out,
-                        &d.inventory.borrow(),
-                    )
-                });
                 match result {
                     Ok(delta) => {
                         d.apply_workspace(delta, &cancel, false);
