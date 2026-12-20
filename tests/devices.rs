@@ -12,6 +12,86 @@ fn sample(id: &str) -> Inventory {
     Inventory::parse(text.as_bytes()).unwrap()
 }
 
+fn usb_with_mounts(mounts: &[&str]) -> Inventory {
+    let report = serde_json::json!({"blockdevices": [{
+        "path": "/dev/sdb", "type": "disk", "tran": "usb", "serial": "sample",
+        "children": [{
+            "path": "/dev/sdb1", "type": "part", "uuid": "abc", "fstype": "ext4",
+            "mountpoints": mounts
+        }]
+    }]});
+    Inventory::parse(&serde_json::to_vec(&report).unwrap()).unwrap()
+}
+
+#[test]
+fn every_mount_of_one_volume_guards_its_own_tabs() {
+    let roots = ["/mnt", "/run/media/test/收藏", "/mnt/archive", "/mnt"];
+    let inv = usb_with_mounts(&roots);
+    assert_eq!(inv.volumes.len(), 1);
+    assert_eq!(inv.volumes[0].mount.as_deref(), Some(Path::new("/mnt")));
+    assert!(inv.can_manage(&inv.volumes[0]));
+    let single = usb_with_mounts(&["/mnt"]);
+    let reconnected = usb_with_mounts(&roots);
+    for root in &roots[..3] {
+        let path = Path::new(root).join("sub");
+        let tab = inv.folder(&path);
+        assert!(matches!(
+            &tab,
+            Place::Directory { volume: Some(v), .. }
+                if v.uuid == "abc" && v.root == Path::new(root)
+        ));
+        assert!(inv.online(&tab));
+        assert!(!inv.online(&Place::folder(&path)));
+        assert!(!Inventory::default().online(&tab));
+        assert_eq!(single.online(&tab), *root == "/mnt");
+        assert!(reconnected.online(&tab));
+    }
+    assert!(!single.can_manage(&inv.volumes[0]));
+}
+
+#[test]
+fn mount_order_does_not_change_identity_but_a_replacement_volume_does() {
+    let first = usb_with_mounts(&["/second", "/first", "/second"]);
+    let mut next = usb_with_mounts(&["/first", "/second"]);
+    assert_eq!(first, next);
+    let tab = first.folder("/second/sub");
+    assert!(next.online(&tab));
+    assert!(next.can_manage(&first.volumes[0]));
+    next.volumes[0].uuid = Some("replacement".into());
+    assert!(!next.online(&tab));
+    assert!(!next.can_manage(&first.volumes[0]));
+    assert!(next.online(&next.folder("/second/sub")));
+}
+
+#[test]
+fn a_secondary_system_mount_blocks_management_of_the_entire_drive() {
+    for root in ["/home", "/usr", "/boot/efi"] {
+        let mut inv = usb_with_mounts(&["/a", root]);
+        let mut other = usb_with_mounts(&[]).volumes.remove(0);
+        other.device = "/dev/sdb2".into();
+        other.uuid = Some("other".into());
+        inv.volumes.push(other);
+        assert!(!inv.can_manage(&inv.volumes[0]), "{root}");
+        assert!(!inv.can_manage(&inv.volumes[1]), "{root}");
+    }
+}
+
+#[test]
+fn a_stacked_secondary_mount_is_ambiguous_even_with_distinct_uuids() {
+    let root = "/run/media/test/收藏";
+    let mut inv = usb_with_mounts(&["/mnt", root]);
+    let tab = inv.folder(root);
+    let mut other = usb_with_mounts(&[root]).volumes.remove(0);
+    other.device = "/dev/sdc1".into();
+    other.drive = "/dev/sdc".into();
+    other.uuid = Some("other".into());
+    inv.volumes.push(other);
+    assert!(!inv.online(&tab));
+    assert!(!inv.online(&inv.folder(root)));
+    assert!(!inv.can_manage(&inv.volumes[0]));
+    assert!(!inv.can_manage(&inv.volumes[1]));
+}
+
 #[test]
 fn parent_bus_and_real_mount_identity_survive_mountpoint_reuse() {
     let list = sample("abc");

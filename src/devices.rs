@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     process::Command,
@@ -20,13 +21,34 @@ pub struct Volume {
     pub name: String,
     pub uuid: Option<String>,
     pub fs_type: String,
+    /// The device card opens one location, but every mount guards navigation.
     pub mount: Option<PathBuf>,
+    other_mounts: BTreeSet<PathBuf>,
     pub removable: bool,
     pub readonly: bool,
     pub total: u64,
     pub available: Option<u64>,
     pub serial: Option<String>,
 }
+
+impl Volume {
+    fn mounts(&self) -> impl Iterator<Item = &PathBuf> {
+        self.mount.iter().chain(&self.other_mounts)
+    }
+
+    fn mounted_at(&self, path: &Path) -> bool {
+        self.mount.as_deref() == Some(path) || self.other_mounts.contains(path)
+    }
+
+    fn same_medium(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.drive == other.drive
+            && self.uuid.is_some()
+            && self.uuid == other.uuid
+            && self.serial == other.serial
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
     pub volumes: Vec<Volume>,
@@ -105,6 +127,7 @@ impl Inventory {
                     uuid: None,
                     fs_type: String::new(),
                     mount: Some("/".into()),
+                    other_mounts: BTreeSet::new(),
                     removable: false,
                     readonly: false,
                     total,
@@ -143,13 +166,21 @@ impl Inventory {
                 "swap" | "crypto_LUKS" | "LVM2_member" | "linux_raid_member"
             )
         {
-            let mount = node
+            let mut other_mounts: BTreeSet<_> = node
                 .mountpoints
                 .iter()
                 .flatten()
                 .filter(|p| p.is_absolute())
+                .cloned()
+                .collect();
+            // Keep a stable primary even when lsblk reorders equal-depth paths.
+            let mount = other_mounts
+                .iter()
                 .min_by_key(|p| p.components().count())
                 .cloned();
+            if let Some(root) = &mount {
+                other_mounts.remove(root);
+            }
             if node.path.starts_with("/dev")
                 && (removable || mount.is_some() || node.kind == "part")
             {
@@ -163,6 +194,7 @@ impl Inventory {
                     uuid: useful(&node.uuid),
                     fs_type,
                     mount,
+                    other_mounts,
                     removable,
                     readonly: node.ro,
                     total: node.size,
@@ -182,13 +214,8 @@ impl Inventory {
         let volume = self
             .volumes
             .iter()
-            .filter_map(|v| {
-                let root = v.mount.as_ref()?;
-                if !path.starts_with(root) {
-                    return None;
-                }
-                Some((root, v))
-            })
+            .flat_map(|v| v.mounts().map(move |root| (root, v)))
+            .filter(|(root, _)| path.starts_with(root))
             .max_by_key(|(root, _)| root.components().count())
             .and_then(|(root, v)| {
                 if root == Path::new("/") {
@@ -218,7 +245,7 @@ impl Inventory {
         // More than one filesystem can be stacked at the same mountpoint.
         self.volumes
             .iter()
-            .filter(|record| record.mount.as_ref() == Some(&v.root))
+            .filter(|record| record.mounted_at(&v.root))
             .count()
             == 1
     }
@@ -233,6 +260,9 @@ impl Inventory {
                 == 1
     }
     pub fn can_manage(&self, volume: &Volume) -> bool {
+        self.manageable(volume).is_some()
+    }
+    fn manageable(&self, expected: &Volume) -> Option<&Volume> {
         const SYSTEM: &[&str] = &[
             "/",
             "/boot",
@@ -244,32 +274,22 @@ impl Inventory {
             "/etc",
             "/run",
         ];
-        volume.removable
+        let volume = self.volumes.iter().find(|v| {
+            v.same_medium(expected)
+                && v.mount == expected.mount
+                && v.other_mounts == expected.other_mounts
+        })?;
+        (volume.removable
+            && expected.removable
             && volume.uuid.as_ref().is_some_and(|u| self.unambiguous(u))
             && !self.volumes.iter().any(|v| {
                 let shared_mount =
-                    volume.mount.is_some() && volume.mount == v.mount && volume.device != v.device;
+                    volume.device != v.device && volume.mounts().any(|root| v.mounted_at(root));
                 let system = v.drive == volume.drive
-                    && v.mount
-                        .as_deref()
-                        .and_then(Path::to_str)
-                        .is_some_and(|root| SYSTEM.contains(&root));
+                    && SYSTEM.iter().any(|root| v.mounted_at(Path::new(root)));
                 shared_mount || system
-            })
-    }
-    fn exact(&self, expected: &Volume) -> io::Result<&Volume> {
-        self.volumes
-            .iter()
-            .find(|v| {
-                self.can_manage(v)
-                    && v.device == expected.device
-                    && v.drive == expected.drive
-                    && v.uuid.is_some()
-                    && v.uuid == expected.uuid
-                    && v.serial == expected.serial
-                    && v.mount == expected.mount
-            })
-            .ok_or_else(|| io::Error::other("卷已变化或无法核对身份，请刷新设备"))
+            }))
+        .then_some(volume)
     }
 }
 
@@ -303,7 +323,9 @@ fn request(op: &str, node: &Path) -> io::Result<()> {
 /// An occupied filesystem must refuse eject. Never issue force, lazy or detach on error.
 pub fn operate(expected: &Volume, action: Action) -> io::Result<DeviceResult> {
     let now = Inventory::discover()?;
-    let v = now.exact(expected)?;
+    let v = now
+        .manageable(expected)
+        .ok_or_else(|| io::Error::other("卷已变化或无法核对身份，请刷新设备"))?;
     match action {
         Action::Mount => {
             if let Some(root) = &v.mount {
@@ -314,7 +336,7 @@ pub fn operate(expected: &Volume, action: Action) -> io::Result<DeviceResult> {
             let root = after
                 .volumes
                 .iter()
-                .find(|n| n.device == v.device && n.uuid == v.uuid && n.serial == v.serial)
+                .find(|n| n.same_medium(v) && after.can_manage(n))
                 .and_then(|n| n.mount.clone())
                 .ok_or_else(|| io::Error::other("已发送请求，尚未确认挂载点"))?;
             Ok(DeviceResult::Mounted(root))
@@ -340,13 +362,11 @@ pub fn operate(expected: &Volume, action: Action) -> io::Result<DeviceResult> {
             {
                 return Err(io::Error::other("设备仍有已挂载卷"));
             }
-            if !after.volumes.iter().any(|n| {
-                n.device == v.device
-                    && n.drive == v.drive
-                    && n.uuid == v.uuid
-                    && n.serial == v.serial
-                    && after.can_manage(n)
-            }) {
+            if !after
+                .volumes
+                .iter()
+                .any(|n| n.same_medium(v) && after.can_manage(n))
+            {
                 return Ok(DeviceResult::UnmountedOnly);
             }
             match request("power-off", &v.drive) {
