@@ -173,7 +173,16 @@ fn guest_inventory_reports_measured_free_space() {
     assert!(v.available.is_some_and(|n| n > 0 && n <= v.total));
     assert_eq!(v.fs_type, "ext4");
     assert!(v.uuid.is_some());
-    println!("PASS {} total={} free={:?}", v.name, v.total, v.available)
+    let root = v.mount.as_ref().unwrap();
+    let stat = rustix::fs::statvfs(root).unwrap();
+    let readonly = stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY);
+    assert_eq!(v.readonly, readonly);
+    assert_eq!(v.total, stat.f_frsize * stat.f_blocks);
+    assert_eq!(v.available, Some(stat.f_frsize * stat.f_bavail));
+    println!(
+        "PASS {} total={} free={:?} ro={readonly}",
+        v.name, v.total, v.available
+    )
 }
 
 #[test]

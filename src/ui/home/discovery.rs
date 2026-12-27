@@ -25,6 +25,7 @@ enum Phase {
 pub(in crate::ui) struct Discovery {
     phase: Cell<Phase>,
     state_loaded: Cell<bool>,
+    starting: Cell<bool>,
     waiting: RefCell<Vec<oneshot::Sender<bool>>>,
     pub(super) operating: RefCell<BTreeSet<PathBuf>>,
 }
@@ -42,6 +43,14 @@ impl Discovery {
             }
             Phase::Scheduled => false,
         }
+    }
+
+    // Navigation only needs one active probe. Unlike a mount event, opening
+    // Home must not invalidate a probe that another pane or F5 already needs.
+    fn request_home(&self) -> bool {
+        !self.starting.get()
+            && matches!(self.phase.get(), Phase::Idle | Phase::Ready)
+            && self.request()
     }
 
     fn finish(&self, success: bool) -> Option<Vec<oneshot::Sender<bool>>> {
@@ -96,6 +105,12 @@ impl Desktop {
         }
     }
 
+    pub(in crate::ui) fn refresh_home_devices(&self) {
+        if self.discovery.request_home() {
+            self.scan_devices();
+        }
+    }
+
     fn scan_devices(&self) {
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
@@ -137,7 +152,10 @@ impl Desktop {
             });
         }
         self.ready.set(true);
+        // The first synchronous Home render already has the startup inventory.
+        self.discovery.starting.set(true);
         self.route();
+        self.discovery.starting.set(false);
     }
 
     fn devices_scanned(&self, result: io::Result<Inventory>) {
@@ -193,6 +211,34 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_navigation_reuses_startup_and_joins_active_probes() {
+        let scan = Discovery::default();
+        assert!(scan.request());
+        scan.finish(true).unwrap();
+        scan.starting.set(true);
+        assert!(!scan.request_home());
+        assert_eq!(scan.phase.get(), Phase::Ready);
+        scan.starting.set(false);
+
+        assert!(scan.request_home());
+        for _ in 0..10 {
+            assert!(!scan.request_home());
+        }
+        assert_eq!(scan.phase.get(), Phase::Scanning);
+        // A real mount event must still invalidate the old result.
+        assert!(!scan.request());
+        assert!(!scan.request_home());
+        assert!(scan.finish(true).is_none());
+        assert!(!scan.request_home());
+        assert_eq!(scan.phase.get(), Phase::Scheduled);
+        scan.phase.set(Phase::Scanning);
+        scan.finish(false).unwrap();
+        assert!(scan.request_home());
+        scan.finish(true).unwrap();
+        assert!(scan.request_home());
+    }
 
     #[test]
     fn invalidated_scans_never_publish_but_the_first_window_has_a_deadline() {

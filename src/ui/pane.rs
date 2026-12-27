@@ -419,7 +419,12 @@ impl Desktop {
             return;
         }
         match &tab.place {
-            Place::Home => self.home_view(id, n, &ui),
+            Place::Home => {
+                self.home_view(id, n, &ui);
+                if !background {
+                    self.refresh_home_devices();
+                }
+            }
             _ => self.listing(target, tab, &ui),
         }
     }

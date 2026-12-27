@@ -90,13 +90,27 @@ struct Block {
     hotplug: bool,
 }
 
-fn space(path: &Path) -> Option<(u64, u64)> {
-    let s = rustix::fs::statvfs(path).ok()?;
-    let unit = s.f_frsize;
-    Some((
-        unit.saturating_mul(s.f_blocks),
-        unit.saturating_mul(s.f_bavail),
-    ))
+struct MountSpace {
+    total: u64,
+    available: u64,
+    readonly: bool,
+}
+
+impl MountSpace {
+    fn from_stat(s: rustix::fs::StatVfs, device_readonly: bool) -> Self {
+        let unit = s.f_frsize;
+        Self {
+            total: unit.saturating_mul(s.f_blocks),
+            available: unit.saturating_mul(s.f_bavail),
+            // A writable block device can still have a read-only mount.
+            readonly: device_readonly || s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
+        }
+    }
+
+    fn read(path: &Path, device_readonly: bool) -> Option<Self> {
+        let stat = rustix::fs::statvfs(path).ok()?;
+        Some(Self::from_stat(stat, device_readonly))
+    }
 }
 
 fn useful(value: &Option<String>) -> Option<String> {
@@ -159,16 +173,19 @@ impl Inventory {
             &Control::default(),Duration::from_secs(5),4*1024*1024)?;
         let mut result = Self::parse(&out)?;
         for volume in &mut result.volumes {
-            if let Some((total, available)) = volume.mount.as_deref().and_then(space) {
-                volume.total = total;
-                volume.available = Some(available);
+            if let Some(path) = &volume.mount
+                && let Some(space) = MountSpace::read(path, volume.readonly)
+            {
+                volume.total = space.total;
+                volume.available = Some(space.available);
+                volume.readonly = space.readonly;
             }
         }
         if !result
             .volumes
             .iter()
             .any(|v| v.mount.as_deref() == Some(Path::new("/")))
-            && let Some((total, available)) = space(Path::new("/"))
+            && let Some(space) = MountSpace::read(Path::new("/"), false)
         {
             result.volumes.insert(
                 0,
@@ -181,9 +198,9 @@ impl Inventory {
                     mount: Some("/".into()),
                     other_mounts: BTreeSet::new(),
                     removable: false,
-                    readonly: false,
-                    total,
-                    available: Some(available),
+                    readonly: space.readonly,
+                    total: space.total,
+                    available: Some(space.available),
                     serial: None,
                 },
             );
@@ -473,4 +490,31 @@ pub fn size_text(bytes: u64) -> String {
         level += 1
     }
     format!("{size:.1} {}", UNITS[level])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MountSpace;
+    use rustix::fs::{StatVfsMountFlags as Flags, statvfs};
+
+    #[test]
+    fn mount_and_device_readonly_flags_are_independent() {
+        let root = tempfile::tempdir().unwrap();
+        for hardware in [false, true] {
+            for mounted in [false, true] {
+                let mut s = statvfs(root.path()).unwrap();
+                s.f_flag = Flags::NOEXEC;
+                if mounted {
+                    s.f_flag |= Flags::RDONLY;
+                }
+                s.f_frsize = 4096;
+                s.f_blocks = 5;
+                s.f_bfree = 3;
+                s.f_bavail = 2;
+                let space = MountSpace::from_stat(s, hardware);
+                assert_eq!(space.readonly, hardware || mounted);
+                assert_eq!((space.total, space.available), (20480, 8192));
+            }
+        }
+    }
 }
