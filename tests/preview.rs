@@ -128,6 +128,35 @@ fn monitor_distinguishes_siblings_from_a_moved_ancestor_or_a_changed_file() {
 }
 
 #[test]
+fn text_preview_rejects_binary_controls_without_changing_layout_or_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    for bytes in [
+        vec![0x17; 713],
+        b"before\x1b[31mred\x1b[0m".to_vec(),
+        b"tail\x7f".to_vec(),
+        "mixed\u{009b}31m".as_bytes().to_vec(),
+        b"truncated\xc3".to_vec(),
+        b"nul\0inside".to_vec(),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        let id = EntryId::read(&path).unwrap();
+        assert!(matches!(load(&path), Err(Error::Unsupported)));
+        assert!(matches!(
+            preview::load_watched(&path, id, 256, &Control::default()),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(EntryId::read(&path).unwrap(), id);
+    }
+
+    for text in ["", "\t\r\n", "\u{feff}中文\t🎨\r\n第二行\n", "a\u{2028}b"] {
+        fs::write(&path, text).unwrap();
+        assert!(matches!(load(&path), Ok(Preview::Text(s)) if s == text));
+    }
+}
+
+#[test]
 fn rejects_special_paths_binary_and_oversize_content() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("binary");

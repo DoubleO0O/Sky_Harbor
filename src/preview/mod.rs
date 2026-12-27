@@ -31,7 +31,7 @@ pub enum Preview {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("仅支持普通文件的图片、PDF 和 UTF-8 文本预览")]
+    #[error("仅支持普通文件中的图片、PDF 和 UTF-8 纯文本")]
     Unsupported,
     #[error("文件太大，已停止预览")]
     TooLarge,
@@ -150,10 +150,15 @@ fn read_entry(
             Preview::Image(rendered)
         }
     } else {
-        if data.contains(&0) {
+        let value = String::from_utf8(data).map_err(|_| Error::Unsupported)?;
+        // Some binary payloads are valid UTF-8. Keep ordinary text layout
+        // literal, but never hand NUL or terminal controls to the text view.
+        if value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        {
             return Err(Error::Unsupported);
         }
-        let value = String::from_utf8(data).map_err(|_| Error::Unsupported)?;
         Preview::Text(value)
     };
     check(control)?;
