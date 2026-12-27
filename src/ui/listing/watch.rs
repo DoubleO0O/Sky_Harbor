@@ -1,11 +1,10 @@
 //! A single nonblocking inotify source per visible directory or label filter.
 //! Watch before enumerating. Consume after enumeration, so an external move
 //! between two streaming batches cannot leave a stale row behind.
-use super::{FileRow, stats};
+use super::{FileRow, Rows, stats};
 use crate::ui::{Desktop, pane::PaneUi, widgets::message};
 use gtk::{
-    gio,
-    glib::{self, BoxedAnyObject, ControlFlow, IOCondition},
+    glib::{self, ControlFlow, IOCondition},
     prelude::*,
 };
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags as R, WatchFlags as W};
@@ -161,7 +160,7 @@ pub(super) struct Live {
     pub target: Target,
     pub place: Place,
     pub hidden: bool,
-    pub store: gio::ListStore,
+    pub store: Rows,
     pub sorted: gtk::SortListModel,
     pub area: gtk::Box,
     pub skipped: usize,
@@ -292,33 +291,27 @@ impl Live {
                     .and_then(|ui| gtk::prelude::GtkWindowExt::focus(&ui.win))
                     .is_some_and(|f| f == *view || f.is_ancestor(view))
         });
-        // The ListStore is unsorted. Walk backwards to keep the remaining
-        // offsets valid. Unchanged BoxedAnyObjects retain selection and focus.
+        // Scan positions differ from sorted display positions. Walk backwards
+        // so removals cannot move a row we still need to inspect.
         for at in (0..old_len).rev() {
-            let Some(obj) = self.store.item(at).and_downcast::<BoxedAnyObject>() else {
+            let Some(row) = self.store.row(at) else {
                 continue;
             };
-            let row = obj.borrow::<FileRow>();
             let Some(next) = changes.remove(&row.item.path) else {
                 continue;
             };
             match next {
                 Some(item) if item.stamp == row.item.stamp => (),
-                Some(item) => {
-                    self.store
-                        .splice(at, 1, &[BoxedAnyObject::new(FileRow::new(item, None))])
-                }
-                None => self.store.remove(at),
+                Some(item) => self.store.update(at, Some(FileRow::new(item, None))),
+                None => self.store.update(at, None),
             }
         }
         let added: Vec<_> = changes
             .into_values()
             .flatten()
-            .map(|item| BoxedAnyObject::new(FileRow::new(item, None)))
+            .map(|item| FileRow::new(item, None))
             .collect();
-        if !added.is_empty() {
-            self.store.extend_from_slice(&added)
-        }
+        self.store.append_rows(added);
         if self.store.n_items() == 0 {
             p.content(&message("folder-open-symbolic", "文件夹是空的", ""));
         } else if old_len == 0 {

@@ -1,3 +1,4 @@
+mod rows;
 mod watch;
 use super::{Desktop, pane::PaneUi, widgets::*};
 use gtk::{
@@ -5,6 +6,7 @@ use gtk::{
     glib::{self, BoxedAnyObject},
     prelude::*,
 };
+use rows::Rows;
 use sky_harbor::{
     catalog::{
         Catalog, labels,
@@ -122,7 +124,7 @@ fn read(
 }
 fn item_at(model: &gtk::MultiSelection, pos: u32) -> Option<FileRow> {
     let boxed = model.item(pos)?.downcast::<BoxedAnyObject>().ok()?;
-    Some(boxed.borrow::<FileRow>().clone())
+    Some(boxed.borrow::<Rc<FileRow>>().as_ref().clone())
 }
 pub(super) fn selected(model: &gtk::MultiSelection) -> Vec<FileRow> {
     let bits = model.selection();
@@ -135,7 +137,7 @@ fn selected_entries(model: &gtk::MultiSelection) -> Selection {
     (0..bits.size() as u32)
         .filter_map(|i| {
             let obj = model.item(bits.nth(i))?.downcast::<BoxedAnyObject>().ok()?;
-            let row = obj.borrow::<FileRow>();
+            let row = obj.borrow::<Rc<FileRow>>();
             let observed = match &row.trash {
                 Some(entry) => Selected::Recycled(Box::new(entry.clone())),
                 None => Selected::File(row.item.id()),
@@ -258,7 +260,7 @@ fn factory(
         let Some(boxed) = li.item().and_downcast::<BoxedAnyObject>() else {
             return;
         };
-        let value = boxed.borrow::<FileRow>();
+        let value = boxed.borrow::<Rc<FileRow>>();
         let f = &value.item;
         let Some(line) = li.child() else { return };
         let Some(img) = line.first_child().and_downcast::<gtk::Image>() else {
@@ -335,27 +337,25 @@ fn row_order(a: &FileRow, b: &FileRow) -> std::cmp::Ordering {
 
 // The scanner orders a bounded prefix. Verify actual rows as they arrive:
 // a slow directory can exceed the time budget, or an entry can change type.
-fn appends_in_order(store: &gio::ListStore, rows: &[FileRow]) -> bool {
+fn appends_in_order(store: &Rows, rows: &[FileRow]) -> bool {
     let Some(first) = rows.first() else {
         return true;
     };
     if let Some(last) = store.n_items().checked_sub(1)
         && store
-            .item(last)
-            .and_downcast::<BoxedAnyObject>()
-            .is_none_or(|obj| row_order(&obj.borrow(), first).is_gt())
+            .row(last)
+            .is_none_or(|row| row_order(&row, first).is_gt())
     {
         return false;
     }
     rows.is_sorted_by(|a, b| !row_order(a, b).is_gt())
 }
 
-fn append_rows(store: &gio::ListStore, sorted: &gtk::SortListModel, rows: Vec<FileRow>) {
+fn append_rows(store: &Rows, sorted: &gtk::SortListModel, rows: Vec<FileRow>) {
     if sorted.sorter().is_none() && !appends_in_order(store, &rows) {
         sorted.set_sorter(Some(&sort()));
     }
-    let batch: Vec<_> = rows.into_iter().map(BoxedAnyObject::new).collect();
-    store.extend_from_slice(&batch);
+    store.append_rows(rows);
 }
 
 fn sort() -> gtk::CustomSorter {
@@ -363,11 +363,11 @@ fn sort() -> gtk::CustomSorter {
         let a = left
             .downcast_ref::<BoxedAnyObject>()
             .unwrap()
-            .borrow::<FileRow>();
+            .borrow::<Rc<FileRow>>();
         let b = right
             .downcast_ref::<BoxedAnyObject>()
             .unwrap()
-            .borrow::<FileRow>();
+            .borrow::<Rc<FileRow>>();
         row_order(&a, &b).into()
     })
 }
@@ -458,7 +458,7 @@ impl Desktop {
         let original = !tab.query.is_empty() || !matches!(tab.place, Place::Directory { .. });
         let compact = ui.root.has_css_class("compact");
         let tiles = tab.view == View::Icons;
-        let store = gio::ListStore::new::<BoxedAnyObject>();
+        let store = Rows::new();
         // Only regular directory lists can use the order checked in append_rows.
         let sorted = gtk::SortListModel::new(Some(store.clone()), (original || tiles).then(sort));
         let selection = gtk::MultiSelection::new(Some(sorted.clone()));
@@ -673,20 +673,27 @@ impl Desktop {
                             let mut first = None;
                             let mut actual = Selection::new();
                             binding.set(true);
+                            let scan_order = sorted.sorter().is_none();
                             for i in 0..selection.n_items() {
-                                if let Some(obj) =
-                                    selection.item(i).and_downcast::<BoxedAnyObject>()
+                                // Inspect unrequested rows without creating a GTK object.
+                                // A sorted selection uses display positions instead.
+                                let row = if scan_order {
+                                    store.row(i)
+                                } else {
+                                    selection
+                                        .item(i)
+                                        .and_downcast::<BoxedAnyObject>()
+                                        .map(|obj| obj.borrow::<Rc<FileRow>>().clone())
+                                };
+                                if let Some(item) = row
+                                    && let Some(observed) = wanted.get(&item.item.path)
+                                    && observed.matches(item.item.id(), item.trash.as_ref())
                                 {
-                                    let item = obj.borrow::<FileRow>();
-                                    if let Some(observed) = wanted.get(&item.item.path)
-                                        && observed.matches(item.item.id(), item.trash.as_ref())
-                                    {
-                                        if first.is_none() {
-                                            first = Some(i)
-                                        }
-                                        selection.select_item(i, false);
-                                        actual.insert(item.item.path.clone(), observed.clone());
+                                    if first.is_none() {
+                                        first = Some(i)
                                     }
+                                    selection.select_item(i, false);
+                                    actual.insert(item.item.path.clone(), observed.clone());
                                 }
                             }
                             binding.set(false);
@@ -855,13 +862,117 @@ mod order_tests {
     }
 
     #[test]
+    fn changed_rows_have_new_handles_and_removed_items_remain_readable() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Rows::new();
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = events.clone();
+        store.connect_items_changed(move |rows, at, gone, added| {
+            let n = rows.n_items();
+            let same = rows
+                .item(at)
+                .is_some_and(|handle| rows.item(at).as_ref() == Some(&handle));
+            captured
+                .borrow_mut()
+                .push((at, gone, added, n, same, rows.item(n).is_none()));
+        });
+        let file = |name: &[u8]| row(root.path(), name, false);
+        store.append_rows(vec![]);
+        store.append_rows(vec![file(b"a"), file(b"b"), file(b"c")]);
+        let first = store.item(0).unwrap();
+        let held = store.item(1).and_downcast::<BoxedAnyObject>().unwrap();
+        let last = store.item(2).unwrap();
+        let id = store.row(1).unwrap().item.id();
+        fs::rename(root.path().join("b"), root.path().join("old")).unwrap();
+        store.update(1, Some(file(b"b")));
+        assert_ne!(
+            store.item(1).and_downcast::<BoxedAnyObject>().unwrap(),
+            held
+        );
+        assert_eq!(store.item(0).unwrap(), first);
+        assert_ne!(store.row(1).unwrap().item.id(), id);
+        assert_eq!(held.borrow::<Rc<FileRow>>().item.id(), id);
+        store.update(0, None);
+        assert_eq!(store.item(1).unwrap(), last);
+        assert_eq!(
+            *events.borrow(),
+            [
+                (0, 0, 3, 3, true, true),
+                (1, 1, 1, 3, true, true),
+                (0, 1, 0, 2, true, true)
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated graphical GTK session"]
+    fn ordered_batches_only_wrap_requested_rows_and_keep_existing_handles() {
+        gtk::init().expect("test requires a graphical session");
+        let root = tempfile::tempdir().unwrap();
+        let store = Rows::new();
+        let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::CustomSorter>);
+        let selection = gtk::MultiSelection::new(Some(sorted.clone()));
+        let file = |number| row(root.path(), format!("{number:04}").as_bytes(), false);
+        append_rows(&store, &sorted, (0..64).map(file).collect());
+        let held = selection.item(5).unwrap();
+        assert!(selection.select_item(5, false));
+        let selected = selected_entries(&selection);
+        append_rows(&store, &sorted, (64..320).map(file).collect());
+        assert_eq!(selection.n_items(), 320);
+        assert_eq!(selection.item(5).unwrap(), held);
+        assert!(selection.item(320).is_none());
+        assert!(selection.item(u32::MAX).is_none());
+        assert!(sorted.sorter().is_none());
+        assert_eq!(selected_entries(&selection), selected);
+        assert_eq!(
+            item_at(&selection, 319).unwrap().item.path,
+            root.path().join("0319")
+        );
+        assert!(
+            store.materialized() < 10,
+            "wrapped {} of 320 rows",
+            store.materialized()
+        );
+    }
+
+    #[test]
+    fn row_storage_follows_the_model_and_outstanding_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Rows::new();
+        let file = |name: &[u8]| row(root.path(), name, false);
+        store.append_rows(vec![file(b"a"), file(b"b"), file(b"c")]);
+        let first = Rc::downgrade(&store.row(0).unwrap());
+        let second = Rc::downgrade(&store.row(1).unwrap());
+        let third = Rc::downgrade(&store.row(2).unwrap());
+        assert_eq!(store.materialized(), 0);
+
+        let held = store.item(1).unwrap();
+        let last = store.item(2).unwrap().downgrade();
+        assert_eq!(store.materialized(), 2);
+        store.update(0, None);
+        assert!(first.upgrade().is_none());
+        assert_eq!(store.item(0).unwrap(), held);
+
+        store.update(0, Some(file(b"d")));
+        assert_eq!(store.materialized(), 1);
+        assert!(second.upgrade().is_some());
+        assert_eq!(last.upgrade(), store.item(1));
+        drop(store);
+        assert!(last.upgrade().is_none());
+        assert!(third.upgrade().is_none());
+        assert!(second.upgrade().is_some());
+        drop(held);
+        assert!(second.upgrade().is_none());
+    }
+
+    #[test]
     fn streamed_rows_check_the_boundary_and_the_whole_incoming_batch() {
         let root = tempfile::tempdir().unwrap();
         let dir = row(root.path(), b"zz", true);
         let upper = row(root.path(), b"A", false);
         let lower = row(root.path(), b"a", false);
         let last = row(root.path(), b"b\xff", false);
-        let store = gio::ListStore::new::<BoxedAnyObject>();
+        let store = Rows::new();
         assert!(appends_in_order(&store, &[]));
         assert!(appends_in_order(
             &store,
@@ -872,7 +983,7 @@ mod order_tests {
             &store,
             &[upper.clone(), last.clone(), lower.clone()]
         ));
-        store.append(&BoxedAnyObject::new(upper));
+        store.append_rows(vec![upper]);
         assert!(appends_in_order(&store, &[lower, last]));
         assert!(!appends_in_order(&store, &[dir]));
     }
@@ -882,7 +993,7 @@ mod order_tests {
     fn late_sorting_preserves_selected_objects_when_new_entries_sort_first() {
         gtk::init().expect("test requires a graphical session");
         let root = tempfile::tempdir().unwrap();
-        let store = gio::ListStore::new::<BoxedAnyObject>();
+        let store = Rows::new();
         let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::CustomSorter>);
         let selection = gtk::MultiSelection::new(Some(sorted.clone()));
         let append = |batch| append_rows(&store, &sorted, batch);

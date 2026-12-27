@@ -536,7 +536,7 @@ impl Desktop {
                     app.alert(id, "拖放目标已变化");
                     return false;
                 };
-                let r = obj.borrow::<FileRow>();
+                let r = obj.borrow::<Rc<FileRow>>();
                 (r.item.kind == Kind::Directory).then(|| (r.item.path.clone(), r.item.id()))
             } else {
                 None
