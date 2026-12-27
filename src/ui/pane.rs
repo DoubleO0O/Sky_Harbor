@@ -83,6 +83,25 @@ impl PaneUi {
         self.serial.set(self.serial.get().wrapping_add(1));
         self.busy.stop();
     }
+    pub(super) fn clear_listing(&self) {
+        self.directory.set(None);
+        self.selection.take();
+        self.view.take();
+    }
+
+    pub(super) fn stop_reading(&self) {
+        self.stop();
+        // Incomplete rows have no live watcher. Leave the tab's saved
+        // selection for the next identity-checked refresh, not for commands.
+        self.clear_listing();
+        self.content(&message(
+            "process-stop-symbolic",
+            "已停止读取",
+            "按 F5 重新读取此位置。",
+        ));
+        self.status.set_text("已停止读取");
+    }
+
     pub fn content(&self, child: &impl IsA<gtk::Widget>) {
         self.home_capacities.take();
         clear(&self.body);
@@ -379,9 +398,7 @@ impl Desktop {
         };
         ui.stop();
         ui.task.replace(Control::default());
-        ui.selection.take();
-        ui.directory.set(None);
-        ui.view.take();
+        ui.clear_listing();
         let keep_search = background && ui.search.is_visible() && tab.place.path().is_some();
         if !keep_search {
             // Two different tabs may have the same nonempty query. Don't
@@ -579,8 +596,7 @@ impl Desktop {
             ui.search.set_text("");
             self.search(id, n, "");
         } else if ui.busy.is_spinning() {
-            ui.stop();
-            ui.status.set_text("已停止读取");
+            ui.stop_reading();
         } else {
             self.restore_address(id, &ui);
             if let Some(sel) = ui.selection.borrow().as_ref() {

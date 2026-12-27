@@ -264,9 +264,7 @@ impl Live {
                 }
                 if matches!(update, Update::Gone) {
                     p.stop();
-                    p.selection.take();
-                    p.view.take();
-                    p.directory.set(None);
+                    p.clear_listing();
                     p.content(&message(
                         "dialog-warning-symbolic",
                         "文件夹已移动或断开",

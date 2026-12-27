@@ -725,9 +725,7 @@ impl Desktop {
                         return glib::ControlFlow::Break;
                     }
                     Ok(ResultPart::Done(Err(e))) => {
-                        p.directory.set(None);
-                        p.selection.take();
-                        p.view.take();
+                        p.clear_listing();
                         p.busy.stop();
                         if retry && matches!(e, Failure::MountChanged) {
                             p.content(&placeholder("正在重新核对设备…"));
@@ -745,8 +743,7 @@ impl Desktop {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        p.busy.stop();
-                        p.status.set_text("读取已停止");
+                        p.stop_reading();
                         return glib::ControlFlow::Break;
                     }
                 }
