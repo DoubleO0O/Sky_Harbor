@@ -199,6 +199,52 @@ fn cancellation_prevents_late_batches() {
 }
 
 #[test]
+fn shortcuts_distinguish_directories_with_trailing_whitespace() {
+    use sky_harbor::devices::Inventory;
+    let d = tempdir().unwrap();
+    let inv = Inventory::default();
+    let mut catalog = Catalog::default();
+    for (index, suffix) in ["", " ", "  ", "\u{a0}", "\u{3000}"].iter().enumerate() {
+        let dir = d.path().join(format!("资料{suffix}"));
+        fs::create_dir(&dir).unwrap();
+        let dest = CloudTarget::from_input(dir.to_str().unwrap());
+        assert_eq!(dest, CloudTarget::Mounted(dir.clone()));
+        catalog
+            .add_cloud_in(&format!("folder-{index}"), dest, &inv)
+            .unwrap();
+        let entry = &catalog.clouds[index];
+        assert_eq!(
+            entry.mounted_place(&inv).unwrap().path(),
+            Some(dir.canonicalize().unwrap().as_path())
+        );
+    }
+    let plain = d.path().join("other");
+    fs::create_dir(&plain).unwrap();
+    let absent = d.path().join("other ");
+    let padded = format!(" {}", plain.display());
+    for invalid in [absent.to_str().unwrap(), padded.as_str()] {
+        assert!(
+            catalog
+                .add_cloud_in("missing", CloudTarget::from_input(invalid), &inv)
+                .is_err()
+        );
+    }
+    assert_eq!(catalog.clouds.len(), 5);
+    let saved = serde_json::to_vec(&catalog).unwrap();
+    let restored: Catalog = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(restored.clouds, catalog.clouds);
+    let original = d.path().join("资料 ");
+    fs::rename(&original, d.path().join("kept")).unwrap();
+    fs::create_dir(&original).unwrap();
+    assert!(restored.clouds[1].mounted_place(&inv).is_err());
+    assert!(restored.clouds[0].mounted_place(&inv).is_ok());
+    assert_eq!(
+        CloudTarget::from_input(" https://example.org/ "),
+        CloudTarget::Website("https://example.org/".into())
+    );
+}
+
+#[test]
 fn cloud_only_accepts_web_or_an_existing_mounted_directory() {
     let d = tempdir().unwrap();
     let mut c = Catalog::default();

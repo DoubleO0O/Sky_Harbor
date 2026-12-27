@@ -750,12 +750,7 @@ impl Desktop {
                     && let Some(d) = weak.upgrade()
                 {
                     let name = name.text().to_string();
-                    let input = target.text().trim().to_owned();
-                    let dest = if input.starts_with('/') {
-                        CloudTarget::Mounted(input.into())
-                    } else {
-                        CloudTarget::Website(input)
-                    };
+                    let dest = CloudTarget::from_input(&target.text());
                     d.update_catalog(id, "已添加云端位置", move |c| {
                         c.add_cloud(&name, dest)
                     });

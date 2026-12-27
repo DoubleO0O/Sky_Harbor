@@ -121,6 +121,18 @@ pub enum CloudTarget {
     Website(String),
     Mounted(#[serde(with = "storage::path_bytes")] PathBuf),
 }
+impl CloudTarget {
+    /// The form accepts absolute local paths or web addresses. A trailing
+    /// space can distinguish two directories, so trim only web input.
+    pub fn from_input(value: &str) -> Self {
+        if value.starts_with('/') {
+            Self::Mounted(value.into())
+        } else {
+            Self::Website(value.trim().to_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cloud {
     pub name: String,
