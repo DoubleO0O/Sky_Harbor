@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +117,49 @@ impl Binding {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct Bindings {
+    rows: Vec<Binding>,
+    // Sort positions once per snapshot. Keep the original entry order for
+    // label filters and persisted catalogs, and never cache filesystem identity checks.
+    order: OnceLock<Vec<usize>>,
+}
+
+impl Bindings {
+    fn order(&self) -> &[usize] {
+        self.order.get_or_init(|| {
+            let mut order: Vec<_> = (0..self.rows.len()).collect();
+            order.sort_unstable_by(|&a, &b| self.rows[a].path.cmp(&self.rows[b].path));
+            order
+        })
+    }
+
+    fn get(&self, path: &Path) -> Option<&Binding> {
+        let order = self.order();
+        let i = order
+            .binary_search_by(|&i| self.rows[i].path.as_path().cmp(path))
+            .ok()?;
+        Some(&self.rows[order[i]])
+    }
+}
+
+// Keep version 1's plain array. Neither the index nor the sharing is persistent.
+mod binding_rows {
+    use super::{Arc, Binding, Bindings};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(data: &Bindings, s: S) -> Result<S::Ok, S::Error> {
+        data.rows.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Bindings>, D::Error> {
+        Ok(Arc::new(Bindings {
+            rows: Vec::<Binding>::deserialize(d)?,
+            ..Bindings::default()
+        }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloudTarget {
     Website(String),
@@ -188,7 +232,8 @@ pub struct Catalog {
     version: u16,
     next: u64,
     pub labels: Vec<Label>,
-    entries: Vec<Binding>,
+    #[serde(with = "binding_rows")]
+    entries: Arc<Bindings>,
     #[serde(default)]
     pub clouds: Vec<Cloud>,
 }
@@ -211,7 +256,7 @@ impl Default for Catalog {
             version: 1,
             next: 4,
             labels,
-            entries: Vec::new(),
+            entries: Arc::default(),
             clouds: Vec::new(),
         }
     }
@@ -261,6 +306,11 @@ fn valid_cloud(target: &CloudTarget) -> bool {
 }
 
 impl Catalog {
+    fn entries_mut(&mut self) -> &mut Vec<Binding> {
+        let bindings = Arc::make_mut(&mut self.entries);
+        bindings.order.take();
+        &mut bindings.rows
+    }
     pub fn load(path: &Path) -> io::Result<Self> {
         let c: Self = storage::load(path)?.unwrap_or_default();
         c.validate()?;
@@ -287,14 +337,20 @@ impl Catalog {
             return Err(storage::invalid());
         }
         let mut keys = BTreeSet::new();
-        let mut paths = BTreeSet::new();
         if self
             .labels
             .iter()
             .any(|l| l.id == 0 || l.id >= self.next || !valid_name(&l.name) || !keys.insert(l.id))
-            || self.entries.iter().any(|e| {
-                !e.path.is_absolute() || !paths.insert(&e.path) || !e.tags.is_subset(&keys)
-            })
+            || self
+                .entries
+                .rows
+                .iter()
+                .any(|e| !e.path.is_absolute() || !e.tags.is_subset(&keys))
+            || self
+                .entries
+                .order()
+                .windows(2)
+                .any(|pair| self.entries.rows[pair[0]].path == self.entries.rows[pair[1]].path)
             || self.clouds.iter().any(|c| !c.valid())
         {
             return Err(storage::invalid());
@@ -382,7 +438,7 @@ impl Catalog {
     }
     pub fn delete_label(&mut self, id: u64) {
         self.labels.retain(|l| l.id != id);
-        self.entries.retain_mut(|e| {
+        self.entries_mut().retain_mut(|e| {
             e.tags.remove(&id);
             !e.tags.is_empty()
         });
@@ -436,7 +492,7 @@ impl Catalog {
                 .map_err(|_| io::Error::other("选中的项目已变化，请刷新后重新选择"))?;
             checked.insert(p.clone(), identity);
         }
-        self.entries.retain_mut(|e| {
+        self.entries_mut().retain_mut(|e| {
             if let Some(identity) = checked.remove(&e.path) {
                 if e.identity != identity {
                     e.tags.clear();
@@ -457,7 +513,7 @@ impl Catalog {
             .filter_map(|(&id, &present)| present.then_some(id))
             .collect();
         if !added.is_empty() {
-            self.entries
+            self.entries_mut()
                 .extend(checked.into_iter().map(|(path, identity)| Binding {
                     path,
                     identity,
@@ -468,6 +524,7 @@ impl Catalog {
     }
     pub fn tags(&self, path: &Path) -> Vec<Label> {
         self.entries
+            .rows
             .iter()
             .find(|e| e.path == path && e.matches())
             .map(|e| {
@@ -481,6 +538,7 @@ impl Catalog {
     }
     pub fn paths(&self, id: u64) -> impl Iterator<Item = &Path> {
         self.entries
+            .rows
             .iter()
             .filter(move |e| e.tags.contains(&id) && e.matches())
             .map(|e| e.path.as_path())
@@ -490,6 +548,7 @@ impl Catalog {
             source: source.to_path_buf(),
             bindings: self
                 .entries
+                .rows
                 .iter()
                 .filter(|e| e.path.starts_with(source))
                 .filter_map(|e| {
@@ -558,20 +617,20 @@ impl Catalog {
         }
         verify_destination()?;
         let targets: BTreeSet<_> = changes.iter().map(|e| &e.path).collect();
-        self.entries
-            .retain(|e| !targets.contains(&e.path) && !moved.contains(e.path.as_path()));
-        self.entries.extend(changes);
+        let entries = self.entries_mut();
+        entries.retain(|e| !targets.contains(&e.path) && !moved.contains(e.path.as_path()));
+        entries.extend(changes);
         Ok(())
     }
     pub fn lookup(&self) -> Lookup<'_> {
         Lookup {
-            bindings: self.entries.iter().map(|e| (e.path.as_path(), e)).collect(),
+            bindings: &self.entries,
             labels: &self.labels,
         }
     }
 }
 pub struct Lookup<'a> {
-    bindings: BTreeMap<&'a Path, &'a Binding>,
+    bindings: &'a Bindings,
     labels: &'a [Label],
 }
 impl Lookup<'_> {

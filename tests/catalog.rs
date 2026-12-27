@@ -678,3 +678,90 @@ fn search_results_keep_the_actual_parent_even_for_two_links_to_the_same_file() {
         assert_eq!(single.stamp, row.stamp);
     }
 }
+
+#[test]
+fn readers_share_binding_paths_until_an_edit_and_still_check_identity() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("kept");
+    let moved = root.path().join("old");
+    fs::write(&path, b"original").unwrap();
+    let mut active = Catalog::default();
+    active
+        .set_many(std::slice::from_ref(&path), 1, true)
+        .unwrap();
+    let before = serde_json::to_vec(&active).unwrap();
+    let reader = active.clone();
+    let old_view = reader.lookup();
+    assert_eq!(old_view.tags(&path)[0].name, "重要");
+    assert!(
+        std::ptr::eq(
+            reader.paths(1).next().unwrap(),
+            active.paths(1).next().unwrap()
+        ),
+        "starting a background read copied the bound path"
+    );
+
+    active
+        .set_many(std::slice::from_ref(&path), 1, false)
+        .unwrap();
+    assert!(active.lookup().tags(&path).is_empty());
+    assert_eq!(old_view.tags(&path)[0].id, 1);
+    fs::rename(&path, &moved).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    assert!(old_view.tags(&path).is_empty());
+    active
+        .set_many(std::slice::from_ref(&path), 2, true)
+        .unwrap();
+    assert_eq!(active.lookup().tags(&path)[0].id, 2);
+    assert!(old_view.tags(&path).is_empty());
+    assert_eq!(serde_json::to_vec(&reader).unwrap(), before);
+}
+
+#[test]
+fn indexed_readers_see_their_own_order_after_deletion_edit_and_move() {
+    let root = tempdir().unwrap();
+    let [a, b, z, target] = ["a", "b", "z", "0"].map(|n| root.path().join(n));
+    for path in [&a, &b, &z] {
+        fs::write(path, b"label").unwrap();
+    }
+    let mut catalog = Catalog::default();
+    for (path, id) in [(&z, 1), (&a, 2), (&b, 3)] {
+        catalog
+            .set_many(std::slice::from_ref(path), id, true)
+            .unwrap();
+    }
+    let encoded = serde_json::to_value(&catalog).unwrap();
+    assert_eq!(encoded["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(encoded["entries"][0]["tags"], serde_json::json!([1]));
+    let mut current: Catalog = serde_json::from_value(encoded.clone()).unwrap();
+    current.validate().unwrap();
+    let tags = |c: &Catalog, p: &std::path::Path| {
+        c.lookup()
+            .tags(p)
+            .into_iter()
+            .map(|l| l.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tags(&current, &a), [2]);
+    let old = current.clone();
+    current.delete_label(2);
+    assert!(tags(&current, &a).is_empty());
+    assert_eq!(tags(&old, &a), [2]);
+    assert_eq!(tags(&current, &b), [3]);
+    current.set_many(std::slice::from_ref(&a), 3, true).unwrap();
+    assert_eq!(tags(&current, &a), [3]);
+    let plan = current.plan(&z);
+    let Outcome::Done(receipt) = Transfer::new(&z, &target, Operation::Move)
+        .run(&Control::default())
+        .unwrap()
+    else {
+        panic!()
+    };
+    current.published(&plan, &receipt, false).unwrap();
+    assert!(tags(&current, &z).is_empty());
+    assert_eq!(tags(&current, &target), [1]);
+    assert_eq!(tags(&current, &b), [3]);
+    assert!(tags(&old, &target).is_empty());
+    assert!(tags(&old, &z).is_empty());
+    assert_eq!(serde_json::to_value(&old).unwrap(), encoded);
+}

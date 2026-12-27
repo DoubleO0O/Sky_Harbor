@@ -165,7 +165,7 @@ pub fn scan(
     let mut roots = Roots::default();
     let mut incomplete = false;
     let mut skipped = 0;
-    for entry in &catalog.entries {
+    for entry in &catalog.entries.rows {
         control.check()?;
         if !entry.tags.contains(&id) || entry.path.starts_with(exclude) {
             continue;
