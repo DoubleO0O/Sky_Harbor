@@ -63,6 +63,51 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["trace"]["multiple_titles"], 1)
         self.assertFalse(report["mismatched_pages"])
 
+    def test_reader_gap_at_large_offsets_is_not_rounded_to_the_cutoff(self):
+        raw, rows = extended()
+        # The same pair near the end of the run spans a different number of
+        # keyboard ticks and reader milliseconds. Preserve both measurements.
+        for stamp, listed in [("9999998.009999999", True), ("9999998.010", False)]:
+            shifted = []
+            for event in raw:
+                time, body = event.split(" ", 1)
+                if int(time) >= 299:
+                    time = "9999998" if time == "299" else stamp
+                shifted.append(f"{time} {body}")
+            report = analyze(shifted, map(json.dumps, rows), 300, gdk=True)
+            gap = {"step": 300, "keyboard_gap_ms": 500, "reader_gap_ms": 9.999999}
+            self.assertEqual(report["timing"]["read_under_10_ms"], [gap] if listed else [])
+            json.dumps(report)
+
+    def test_idle_minimum_uses_exact_recorded_seconds(self):
+        events, rows = traces(300)
+        rows[0]["elapsed"] = 1.08
+        rows[1]["elapsed"] = 16.08
+        self.assertEqual(evaluate(events, rows, 300)["checkpoints"], 15)
+
+    def test_fractionally_long_idle_is_sufficient(self):
+        events, rows = traces(300)
+        records = list(map(json.dumps, rows))
+        elapsed = '"elapsed": 15.00000000000000000000000000001'
+        records[1] = records[1].replace('"elapsed": 16', elapsed)
+        self.assertEqual(analyze(events, records, 300)["checkpoints"], 15)
+
+    def test_fractionally_short_idle_cannot_round_up(self):
+        events, rows = traces(300)
+        for short in ("14.9999999999999999", "14.999999999999999999999999999999999"):
+            records = list(map(json.dumps, rows))
+            records[1] = records[1].replace('"elapsed": 16', '"elapsed": ' + short)
+            with self.subTest(short=short), self.assertRaises(InvalidTrace):
+                analyze(events, records, 300)
+
+    def test_invalid_clock_exponents_never_leak_input(self):
+        row = json.dumps(traces(300)[1][0])
+        for bad in ("1e9999999999999999999", "1e-9999999999999999999"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidTrace) as exc:
+                    point(row.replace('"elapsed": 0', '"elapsed": ' + bad))
+                self.assertNotIn(bad, str(exc.exception))
+
     def test_gdk_missing_events_repeats_and_clock_origin(self):
         raw, rows = extended()
         self.assertEqual(analyze(raw, map(json.dumps, rows), 300, gdk=True)["trace"],

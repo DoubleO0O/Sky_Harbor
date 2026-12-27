@@ -51,6 +51,54 @@ class BurstTraceTests(unittest.TestCase):
         with self.assertRaises(InvalidTrace):
             check(samples([stroke(0), stroke(2)]), 2, True)
 
+    def test_a_title_cannot_outrun_the_matching_gdk_press(self):
+        first, second = stroke(0), stroke(2)
+        for group in [
+            first[:1] + PAGES[:1] + first[1:] + second + PAGES[1:],
+            first + PAGES + second,
+            first + second[:1] + PAGES + second[1:],
+        ]:
+            with self.subTest(group=group), self.assertRaisesRegex(InvalidTrace, "GDK press"):
+                check(samples([group]), 2, True)
+
+        # The first reply may arrive while the next press is being decoded.
+        group = first + second[:1] + PAGES[:1] + second[1:] + PAGES[1:]
+        self.assertEqual(check(samples([group]), 2, True)["different_bursts"], [])
+        group = first[:2] + PAGES[:1] + first[2:] + second + PAGES[1:]
+        self.assertEqual(check(samples([group]), 2, False)["different_bursts"], [])
+
+    def test_records_from_the_same_clock_tick_keep_their_input_order(self):
+        rows = list(samples([PAIR + PAGES]))
+        rows = [("1 " + x.split(" ", 1)[1]) if x.startswith("1.") else x for x in rows]
+        self.assertEqual(check(rows, 2, True)["different_bursts"], [])
+        page = rows.pop(rows.index("1 page 1000"))
+        rows.insert(rows.index("1 gdk-press 4 0"), page)
+        with self.assertRaisesRegex(InvalidTrace, "GDK press"):
+            check(rows, 2, True)
+
+    def test_keyboard_clock_origin_is_required_for_single_and_paired_runs(self):
+        for pairs in (True, False):
+            with self.subTest(pairs=pairs), self.assertRaisesRegex(InvalidTrace, "origin"):
+                check(samples([SECOND + PAGES]), 2, pairs)
+
+    def test_pair_boundaries_use_exact_recorded_timestamps(self):
+        def at(t, lines):
+            return [f"{t} {event}" for event in lines]
+
+        start = list(samples([]))[:4]
+        end = ["9999999.5 focus-out", "9999999.6 exit 0"]
+        for t in ("2", "3", "9999998"):
+            first = start + at(t, stroke(0))
+            with self.subTest(t=t):
+                pair = first + at(t + ".009999999", stroke(2) + PAGES)
+                self.assertEqual(check(pair + end, 2, True)["different_bursts"], [])
+                with self.assertRaisesRegex(InvalidTrace, "delivered together"):
+                    check(first + at(t + ".010", stroke(2) + PAGES) + end, 2, True)
+                with self.assertRaisesRegex(InvalidTrace, "separation"):
+                    check(pair + at(t + ".5", SECOND + PAGES) + end, 4, True)
+                both = pair + at(t + ".500000001", SECOND + PAGES) + end
+                self.assertEqual(check(both, 4, True)["different_bursts"], [])
+
     def test_fails_closed_on_ambiguous_evidence(self):
         rows = list(samples([PAIR + PAGES]))
         for bad in [

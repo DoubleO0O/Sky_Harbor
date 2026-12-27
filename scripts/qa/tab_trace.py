@@ -8,6 +8,7 @@ change is not a presented frame. Confirm selections separately in the UI.
 import argparse
 from collections import Counter
 from dataclasses import dataclass, field
+from decimal import Decimal
 import json
 import re
 import sys
@@ -25,9 +26,11 @@ LINE = re.compile(
 
 @dataclass
 class Stroke:
-    pressed: float
-    released: float | None = None
-    titles: list[tuple[float, int]] = field(default_factory=list)
+    # Preserve the recorded order even when nearby decimal timestamps
+    # cannot be distinguished as binary floats. Convert only for JSON.
+    pressed: Decimal
+    released: Decimal | None = None
+    titles: list[tuple[Decimal, int]] = field(default_factory=list)
 
 
 def parse(lines, expected):
@@ -38,12 +41,12 @@ def parse(lines, expected):
     started = False
     exited = False
     setup = []
-    previous = 0.0
+    previous = Decimal(0)
     for line_no, line in enumerate(lines, 1):
         match = LINE.fullmatch(line.rstrip("\r\n"))
         if not match or exited or line_no > expected * 5 + 10:
             raise InvalidTrace(f"unexpected record at line {line_no}")
-        now, event = float(match[1]), match[2]
+        now, event = Decimal(match[1]), match[2]
         if now < previous:
             raise InvalidTrace(f"nonmonotonic clock at line {line_no}")
         previous = now
@@ -107,8 +110,8 @@ def summarize(strokes):
         if len(sizes) != 1:
             anomaly.append({
                 "step": step,
-                "pressed_s": stroke.pressed,
-                "released_s": stroke.released,
+                "pressed_s": float(stroke.pressed),
+                "released_s": float(stroke.released),
                 "titles": sizes,
             })
     return {

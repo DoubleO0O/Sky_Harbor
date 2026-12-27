@@ -7,6 +7,7 @@ two synthetic directories are recognized. No raw GTK debug log is accepted.
 
 import argparse
 from collections import Counter
+from decimal import Decimal
 import json
 import re
 import sys
@@ -20,24 +21,27 @@ LINE = re.compile(
     r"gdk-(?:press|release) 4 0|focus-in|focus-out|exit 0|mods \d{1,2})"
 )
 KEYS = ("tab-down", "gdk-press", "tab-up", "gdk-release")
+PAIR_LIMIT_S = Decimal("0.010")
+BURST_SEPARATION_S = Decimal("0.500")
 
 
 def check(lines, expected, pairs, *, observe=None):
     if not 1 <= expected <= 100_000 or (pairs and expected % 2):
         raise InvalidTrace("invalid number of expected key presses")
-    previous_time = 0.0
+    previous_time = Decimal(0)
     previous_tick = -1
     focused = started = exited = False
     page = count = phase = ctrl = 0
     batch_size = 2 if pairs else 1
     counts = []
     setup = 0
-    first = 0.0
+    first = Decimal(0)
+    pending_titles = 0
     for number, line in enumerate(lines, 1):
         match = LINE.fullmatch(line.rstrip("\r\n"))
         if not match or exited or number > expected * 12 + 100:
             raise InvalidTrace(f"unexpected record at line {number}")
-        now, fields = float(match[1]), match[2].split()
+        now, fields = Decimal(match[1]), match[2].split()
         if now < previous_time:
             raise InvalidTrace("nonmonotonic arrival time")
         previous_time = now
@@ -68,6 +72,11 @@ def check(lines, expected, pairs, *, observe=None):
             elif not focused:
                 raise InvalidTrace("title after focus left")
             else:
+                # A queued pair may produce both titles after the second press.
+                # A title cannot count toward a press GDK has not seen yet.
+                if not pending_titles:
+                    raise InvalidTrace("title change before corresponding GDK press")
+                pending_titles -= 1
                 counts[-1] += 1
         else:
             if not focused or action != KEYS[phase] or ctrl != 4:
@@ -77,15 +86,19 @@ def check(lines, expected, pairs, *, observe=None):
                 if tick < previous_tick or tick > 2**32 - 1:
                     raise InvalidTrace("nonmonotonic keyboard time")
                 previous_tick = tick
+            if action == "gdk-press":
+                pending_titles += 1
             if action == "tab-down":
+                if not count and previous_tick != 0:
+                    raise InvalidTrace("missing initial keyboard time origin")
                 if not count and setup != 2:
                     raise InvalidTrace("missing initial page pair")
                 if count % batch_size == 0:
-                    if pairs and count and now - first <= 0.5:
+                    if pairs and count and now - first <= BURST_SEPARATION_S:
                         raise InvalidTrace("insufficient separation between bursts")
                     first = now
                     counts.append(0)
-                elif now - first >= 0.01:
+                elif now - first >= PAIR_LIMIT_S:
                     raise InvalidTrace("two presses were not delivered together")
                 count += 1
             phase = (phase + 1) % len(KEYS)

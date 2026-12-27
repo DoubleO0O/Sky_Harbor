@@ -52,6 +52,17 @@ class TabTraceTest(unittest.TestCase):
             with self.subTest(events=events), self.assertRaises(InvalidTrace):
                 evaluate(events)
 
+    def test_long_running_clock_preserves_nanosecond_order(self):
+        start = ["0 page 1000", "0 focus-in", "0 page 10000"]
+        stop = ["9999999 focus-out", "9999999 exit 0"]
+        pressed = "9999998 tab-down 1"
+        released = "9999998.000000001 tab-up 1"
+        title = "9999998.000000002 page 1000"
+        result = summarize(parse(start + [pressed, released, title] + stop, 1))
+        self.assertEqual(result["title_after_release"], 1)
+        with self.assertRaisesRegex(InvalidTrace, "nonmonotonic"):
+            parse(start + [pressed, title, released] + stop, 1)
+
     def test_rejects_clock_reversal_without_echoing_input(self):
         with self.assertRaisesRegex(InvalidTrace, "nonmonotonic"):
             parse(["2 page 1000", "1 focus-in"], 1)

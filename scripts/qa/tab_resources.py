@@ -4,6 +4,7 @@ Reports observed deltas only. RSS and PSS do not measure live allocations.
 The two monotonic clocks start separately, so match by step and observed page.
 """
 import argparse
+from decimal import ROUND_FLOOR, Decimal, DecimalException, localcontext
 import json
 import statistics
 import sys
@@ -26,8 +27,8 @@ def unique(pairs):
 
 def point(line):
     try:
-        row = json.loads(line, object_pairs_hook=unique)
-    except (ValueError, RecursionError):
+        row = json.loads(line, object_pairs_hook=unique, parse_float=Decimal)
+    except (ValueError, RecursionError, DecimalException):
         raise InvalidTrace("invalid resource record") from None
     if not isinstance(row, dict) or row.keys() != KEYS:
         raise InvalidTrace("unexpected resource fields")
@@ -35,13 +36,22 @@ def point(line):
         if type(row[key]) is not int or not 0 <= row[key] < 2**63:
             raise InvalidTrace("invalid resource counter")
     elapsed = row["elapsed"]
-    if type(elapsed) not in (float, int) or not 0 <= elapsed < 2**63:
+    if type(elapsed) not in (Decimal, int) or not 0 <= elapsed < 2**63:
         raise InvalidTrace("invalid elapsed time")
     if min(row["Threads"], row["fds"], row["Rss"], row["Pss"]) == 0:
         raise InvalidTrace("empty process sample")
     if row["Pss"] > row["Rss"] or max(row["Pss_Anon"], row["Pss_File"]) > row["Pss"]:
         raise InvalidTrace("inconsistent rollup")
     return row
+
+
+def sufficient_idle(start, end):
+    # The threshold is an integer. Rounding down keeps a wait just under
+    # 15 seconds below the cutoff, even for very long fractional inputs.
+    with localcontext() as context:
+        context.prec = 28
+        context.rounding = ROUND_FLOOR
+        return end - start >= 15
 
 
 def gdk_strokes(events, expected):
@@ -65,7 +75,7 @@ def gdk_strokes(events, expected):
         raise InvalidTrace("missing initial keyboard time origin")
     strokes = parse(simple, expected)
     keyboard = [b - a for a, b in zip(ticks, ticks[1:])]
-    pipe = [round(1000 * (b.pressed - a.pressed), 6) for a, b in zip(strokes, strokes[1:])]
+    pipe = [float(1000 * (b.pressed - a.pressed)) for a, b in zip(strokes, strokes[1:])]
 
     def distribution(ms):
         values = sorted(ms)
@@ -105,7 +115,7 @@ def analyze(events, resources, expected, *, gdk=False):
                 raise InvalidTrace("unexpected checkpoint order")
             if rows and row["elapsed"] <= rows[-1]["elapsed"]:
                 raise InvalidTrace("nonmonotonic resource clock")
-            if kind == "idle" and row["elapsed"] - rows[-1]["elapsed"] < 15:
+            if kind == "idle" and not sufficient_idle(rows[-1]["elapsed"], row["elapsed"]):
                 raise InvalidTrace("short idle interval")
             if row["expected"] != ("items-1000" if step % 2 else "items-10000"):
                 raise InvalidTrace("incorrect checkpoint plan")
