@@ -1,4 +1,4 @@
-use super::{Desktop, Id, pane::PaneUi, tabs::Edit, widgets::*};
+use super::{Desktop, Id, home::Sidebar, pane::PaneUi, tabs::Edit, widgets::*};
 use gtk::{
     gdk::{Key, ModifierType as Mod},
     glib,
@@ -68,7 +68,7 @@ pub(super) struct WindowUi {
     pub win: gtk::ApplicationWindow,
     pub panels: super::panels::Panels,
     pub binding: Rc<super::mirror::Binding>,
-    pub sidebar: gtk::Box,
+    pub sidebar: Sidebar,
     pub sidebar_scroll: gtk::ScrolledWindow,
     pub panes: RefCell<Vec<Rc<PaneUi>>>,
     brand: gtk::Box,
@@ -293,10 +293,8 @@ impl Desktop {
         let root = column(0);
         let content = gtk::Overlay::new();
         content.set_vexpand(true);
-        let sidebar = column(3);
-        sidebar.add_css_class("sidebar");
-        sidebar.set_vexpand(true);
-        let sidebar_scroll = scroll(&sidebar);
+        let sidebar = Sidebar::new();
+        let sidebar_scroll = scroll(&sidebar.root);
         sidebar_scroll.add_css_class("sidebar-host");
         sidebar_scroll.set_width_request(204);
         sidebar_scroll.set_hexpand(false);
@@ -765,7 +763,7 @@ impl Desktop {
             }
             self.schedule_checkpoint();
             self.decorate(id);
-            self.refresh_sidebar(id)
+            self.highlight_sidebar(id)
         }
     }
     pub(super) fn new_window(&self, place: Place) {

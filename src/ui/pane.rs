@@ -431,7 +431,7 @@ impl Desktop {
         self.refresh_tabs(id, n);
         if active {
             self.decorate(id);
-            self.refresh_sidebar(id)
+            self.highlight_sidebar(id)
         }
         if !self.inventory.borrow().online(&tab.place) {
             ui.content(&message(

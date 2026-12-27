@@ -559,7 +559,16 @@ impl Desktop {
         self.queue.borrow_mut().record(finished.detail);
         self.dismiss_finished_blockers();
         if let Some(catalog) = finished.report.catalog.take() {
+            // A transfer can return a fresh catalog from another process.
+            // Only changes to the visible definitions invalidate the actions.
+            let links_changed = {
+                let previous = self.catalog.borrow();
+                previous.labels != catalog.labels || previous.clouds != catalog.clouds
+            };
             self.catalog.replace(catalog);
+            if links_changed {
+                self.refresh_sidebars();
+            }
         }
         let mut affected = BTreeSet::<PathBuf>::new();
         let mut highlight = Selection::new();

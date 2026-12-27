@@ -12,6 +12,7 @@ use sky_harbor::{
     navigation::Place,
 };
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -79,6 +80,54 @@ pub(super) fn shortcuts(home: &Path) -> Vec<Shortcut> {
     }
     items
 }
+// A window can have several shortcuts to the same place. Keep the full
+// place (including its volume), never the displayed name, for each button.
+pub(super) struct Sidebar {
+    pub root: gtk::Box,
+    press: gtk::GestureClick,
+    links: RefCell<Vec<(Place, gtk::Button)>>,
+}
+
+impl Sidebar {
+    pub fn new() -> Self {
+        let root = column(3);
+        root.add_css_class("sidebar");
+        root.set_vexpand(true);
+        let press = gtk::GestureClick::new();
+        press.set_button(0);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        root.add_controller(press.clone());
+        Self {
+            root,
+            press,
+            links: RefCell::default(),
+        }
+    }
+
+    fn has_interaction(&self) -> bool {
+        self.press.is_active()
+            || self
+                .root
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus.is_ancestor(&self.root))
+    }
+
+    fn highlight(&self, active: Option<&Place>) {
+        for (place, button) in self.links.borrow().iter() {
+            let selected = Some(place) == active;
+            if selected == button.has_css_class("chosen") {
+                continue;
+            }
+            if selected {
+                button.add_css_class("chosen");
+            } else {
+                button.remove_css_class("chosen");
+            }
+        }
+    }
+}
+
 fn section(name: &str) -> gtk::Label {
     label(name, "section")
 }
@@ -363,16 +412,42 @@ impl Desktop {
         }
         btn
     }
+
+    // A release after switching tabs or panes must not navigate the new
+    // page. Rebuild during an interaction to cancel the old button as before.
+    pub(super) fn highlight_sidebar(&self, id: Id) {
+        let Some(ui) = self.ui(id) else { return };
+        if ui.sidebar.has_interaction() {
+            self.refresh_sidebar(id);
+        } else {
+            ui.sidebar.highlight(self.active_place(id).as_ref());
+        }
+    }
+
+    pub(super) fn refresh_sidebars(&self) {
+        let ids: Vec<_> = self.windows.borrow().keys().copied().collect();
+        for id in ids {
+            self.refresh_sidebar(id);
+        }
+    }
+
     pub(super) fn refresh_sidebar(&self, id: Id) {
         let Some(ui) = self.ui(id) else { return };
-        let side = &ui.sidebar;
+        let side = &ui.sidebar.root;
+        ui.sidebar.links.take();
         clear(side);
-        side.append(&self.shortcut(id, "首页", "go-home-symbolic", Place::Home));
+        let mut links = Vec::new();
+        let mut shortcut = |name: &str, img: &str, place: Place| {
+            let btn = self.shortcut(id, name, img, place.clone());
+            side.append(&btn);
+            links.push((place, btn));
+        };
+        shortcut("首页", "go-home-symbolic", Place::Home);
         let inv = self.inventory.borrow();
         for s in self.common.borrow().iter().take(5) {
-            side.append(&self.shortcut(id, s.name, s.icon, inv.folder(&s.path)));
+            shortcut(s.name, s.icon, inv.folder(&s.path));
         }
-        side.append(&self.shortcut(id, "回收站", "user-trash-symbolic", Place::Trash));
+        shortcut("回收站", "user-trash-symbolic", Place::Trash);
         side.append(&section("存储设备"));
         for v in &inv.volumes {
             let line = row(1);
@@ -384,13 +459,9 @@ impl Desktop {
             );
             b.set_hexpand(true);
             b.add_css_class("side-button");
-            if v.mount
-                .as_ref()
-                .is_some_and(|p| self.active_place(id) == Some(inv.folder(p)))
-            {
-                b.add_css_class("chosen")
-            }
-            if v.mount.is_none() {
+            if let Some(path) = &v.mount {
+                links.push((inv.folder(path), b.clone()));
+            } else {
                 b.add_css_class("unmounted")
             }
             b.set_tooltip_text(Some(&format!(
@@ -418,7 +489,7 @@ impl Desktop {
             self.action(move |d| {
                 d.browser.borrow_mut().labels_expanded = !labels;
                 d.schedule_checkpoint();
-                d.refresh_sidebar(id)
+                d.refresh_sidebars()
             }),
         );
         head.add_css_class("fold");
@@ -451,10 +522,8 @@ impl Desktop {
                 line.append(&short(&tag.name, ""));
                 btn.set_child(Some(&line));
                 btn.add_css_class("side-button");
-                if self.active_place(id) == Some(Place::Label(k)) {
-                    btn.add_css_class("chosen")
-                }
                 side.append(&btn);
+                links.push((Place::Label(k), btn));
             }
         }
         side.append(&section("云端位置"));
@@ -485,6 +554,8 @@ impl Desktop {
         );
         add.add_css_class("side-button");
         side.append(&add);
+        ui.sidebar.links.replace(links);
+        ui.sidebar.highlight(self.active_place(id).as_ref());
     }
     pub(super) fn home_view(&self, id: Id, n: usize, ui: &Rc<PaneUi>) {
         let page = column(10);
@@ -775,5 +846,69 @@ fn cloud_address(entry: &Cloud) -> String {
     match &entry.target {
         CloudTarget::Mounted(path) => printable(path),
         CloudTarget::Website(url) => url.clone(),
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+    use sky_harbor::navigation::VolumeRef;
+
+    #[test]
+    #[ignore = "requires a dedicated graphical GTK session"]
+    fn navigation_keeps_sidebar_links_bound_to_their_volume_and_window() {
+        gtk::init().expect("test requires a graphical session");
+        let window = gtk::Window::new();
+        let sidebar = Sidebar::new();
+        window.set_child(Some(&sidebar.root));
+        let mounted = |uuid: &str| Place::Directory {
+            path: "/synthetic/dock".into(),
+            volume: Some(VolumeRef {
+                uuid: uuid.into(),
+                root: "/synthetic/dock".into(),
+            }),
+        };
+        let buttons = [
+            mounted("first"),
+            mounted("first"),
+            mounted("second"),
+            Place::Label(4),
+            Place::Home,
+            Place::Trash,
+        ]
+        .map(|place| {
+            let button = gtk::Button::new();
+            sidebar.root.append(&button);
+            (place, button)
+        });
+        sidebar.links.replace(buttons.to_vec());
+        let selected = || {
+            buttons
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, button))| button.has_css_class("chosen").then_some(index))
+                .collect::<Vec<_>>()
+        };
+        sidebar.highlight(Some(&mounted("first")));
+        assert_eq!(selected(), [0, 1]);
+        sidebar.highlight(Some(&mounted("second")));
+        assert_eq!(selected(), [2]);
+        sidebar.highlight(Some(&Place::folder("/synthetic/dock")));
+        assert!(selected().is_empty());
+        sidebar.highlight(Some(&Place::Label(4)));
+        assert_eq!(selected(), [3]);
+        sidebar.highlight(Some(&Place::Home));
+        assert_eq!(selected(), [4]);
+        sidebar.highlight(Some(&Place::Trash));
+        assert_eq!(selected(), [5]);
+        sidebar.highlight(None);
+        assert!(selected().is_empty());
+        assert!(buttons.iter().all(|(_, b)| b.is_ancestor(&sidebar.root)));
+        window.set_visible(true);
+        assert!(buttons[1].1.grab_focus());
+        assert!(sidebar.has_interaction());
+        sidebar.root.root().unwrap().set_focus(gtk::Widget::NONE);
+        assert!(!sidebar.has_interaction());
+        window.destroy();
     }
 }
