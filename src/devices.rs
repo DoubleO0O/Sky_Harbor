@@ -498,6 +498,41 @@ mod tests {
     use rustix::fs::{StatVfsMountFlags as Flags, statvfs};
 
     #[test]
+    fn refreshing_an_open_directory_rejects_a_replacement_on_the_same_mount() {
+        use crate::{
+            catalog::scan::Directory,
+            fs_ops::{DirectoryId, Failure},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let here = root.path().canonicalize().unwrap();
+        let path = here.join("current");
+        let kept = here.join("kept");
+        std::fs::create_dir(&path).unwrap();
+        let inv = super::Inventory {
+            mounts: Some(super::mounts::Mounts::capture().unwrap().into()),
+            ..Default::default()
+        };
+        let place = inv.folder(&path);
+        let id = DirectoryId::read(&path).unwrap();
+        let reload = || Directory::open_expected(&place, &inv, Some(id));
+        assert_eq!(reload().unwrap().id(), id);
+        std::fs::rename(&path, &kept).unwrap();
+        assert!(reload().is_err());
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("different"), b"replacement").unwrap();
+        assert!(matches!(reload(), Err(Failure::Changed)));
+        let other = Directory::open(&place, &inv).unwrap().id();
+        assert_ne!(other, id);
+        std::fs::rename(&path, here.join("other")).unwrap();
+        std::fs::rename(&kept, &path).unwrap();
+        assert!(matches!(
+            Directory::open_expected(&place, &inv, Some(other)),
+            Err(Failure::Changed)
+        ));
+        assert_eq!(reload().unwrap().id(), id);
+    }
+
+    #[test]
     fn mount_and_device_readonly_flags_are_independent() {
         let root = tempfile::tempdir().unwrap();
         for hardware in [false, true] {

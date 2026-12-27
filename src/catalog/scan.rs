@@ -171,17 +171,30 @@ impl<'a> Directory<'a> {
     }
 
     pub fn open(place: &'a Place, inventory: &'a Inventory) -> Result<Self, Failure> {
+        Self::open_expected(place, inventory, None)
+    }
+
+    /// Before a background reload, compare the newly opened descriptor with
+    /// the directory that was visible. A matching path alone is insufficient.
+    pub fn open_expected(
+        place: &'a Place,
+        inventory: &'a Inventory,
+        expected: Option<DirectoryId>,
+    ) -> Result<Self, Failure> {
         let path = place.path().ok_or(Failure::InvalidName)?;
         if !inventory.online(place) || !inventory.mounts_current() {
             return Err(Failure::MountChanged);
         }
-        let mut directory = Self::pin(path)?;
+        let mut directory = match expected {
+            Some(id) => Self::reopen(path, id)?,
+            None => Self::pin(path)?,
+        };
         directory.inventory = Some(inventory);
         directory.verify()?;
         Ok(directory)
     }
 
-    /// Reopen for a short batch of events from an existing subscription.
+    /// Check a previous identity against the new descriptor before reading entries.
     pub fn reopen(path: &'a Path, expected: DirectoryId) -> Result<Self, Failure> {
         let dir = Self::pin(path)?;
         if dir.id != expected {

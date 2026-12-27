@@ -59,7 +59,8 @@ fn read(
     match tab.place {
         Place::Directory { .. } => {
             control.check()?;
-            let directory = scan::Directory::open(&tab.place, inventory)?;
+            let directory =
+                scan::Directory::open_expected(&tab.place, inventory, tab.expected_directory())?;
             let watch = tab
                 .query
                 .is_empty()
@@ -621,6 +622,10 @@ impl Desktop {
             while start.elapsed() < Duration::from_millis(6) {
                 match rx.try_recv() {
                     Ok(ResultPart::Directory(id, fd)) => {
+                        if !d.browser.borrow_mut().observe_directory(target, &place, id) {
+                            p.stop_reading();
+                            return glib::ControlFlow::Break;
+                        }
                         p.directory.set(Some(id));
                         watch = fd;
                     }
@@ -737,7 +742,11 @@ impl Desktop {
                                 "无法打开此位置",
                                 &e.to_string(),
                             ));
-                            p.status.set_text("读取失败");
+                            p.status.set_text(if matches!(e, Failure::Changed) {
+                                "读取失败，请核对位置再按 F5"
+                            } else {
+                                "读取失败"
+                            });
                         }
                         return glib::ControlFlow::Break;
                     }

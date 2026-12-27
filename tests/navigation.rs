@@ -281,6 +281,94 @@ fn active_tab_survives_reordering_close_reopen_and_split_merge() {
     b.validate().unwrap();
 }
 #[test]
+fn directory_rereads_belong_to_a_visible_tab_and_do_not_survive_login() {
+    use sky_harbor::fs_ops::DirectoryId;
+    let root = tempdir().unwrap();
+    let folder = root.path().join("here");
+    fs::create_dir(&folder).unwrap();
+    let place = Place::folder(&folder);
+    let id = DirectoryId::read(&folder).unwrap();
+    let mut b = Browser::default();
+    let first = b.new_window(place.clone());
+    assert!(b.observe_directory(first, &place, id));
+    let home = b.new_tab(first.window, Place::Home).unwrap();
+    assert!(!b.observe_directory(first, &place, id));
+    assert!(!b.observe_directory(home, &place, id));
+    assert!(!b.observe_directory(home, &Place::Home, id));
+    let window = b.window_mut(first.window).unwrap();
+    assert!(window.pane_mut().activate(first.tab));
+    fs::rename(&folder, root.path().join("original")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let other = DirectoryId::read(&folder).unwrap();
+    assert_ne!(id, other);
+    assert!(!b.observe_directory(first, &place, other));
+    assert_eq!(b.tab_mut(first).unwrap().expected_directory(), Some(id));
+    b.toggle_split(first.window).unwrap();
+    let right = b.resolve(first.window).unwrap();
+    assert_ne!(first.tab, right.tab);
+    assert_eq!(b.tab_mut(right).unwrap().expected_directory(), Some(id));
+    assert!(!b.observe_directory(right, &place, other));
+    b.tab_mut(right).unwrap().forget_directory();
+    assert!(b.observe_directory(right, &place, other));
+    assert_eq!(b.tab_mut(first).unwrap().expected_directory(), Some(id));
+    let mut session = b.session_snapshot();
+    let observed = |b: &mut Browser, t| b.tab_mut(t).unwrap().expected_directory();
+    assert_eq!(observed(&mut session, first), None);
+    let json = serde_json::to_vec(&b).unwrap();
+    let mut after: Browser = serde_json::from_slice(&json).unwrap();
+    for target in [first, right] {
+        assert_eq!(observed(&mut after, target), None);
+    }
+    let left = &mut b.window_mut(first.window).unwrap().panes[0];
+    assert!(left.close(first.tab));
+    assert!(left.reopen());
+    assert_eq!(left.tab().expected_directory(), Some(id));
+    b.validate().unwrap();
+}
+
+#[test]
+fn directory_guards_follow_explicit_navigation_and_completed_moves() {
+    use sky_harbor::fs_ops::DirectoryId;
+    let root = tempdir().unwrap();
+    let here = root.path().join("here");
+    let other = root.path().join("other");
+    let moved = root.path().join("moved");
+    fs::create_dir(&here).unwrap();
+    fs::create_dir(&other).unwrap();
+    let id = DirectoryId::read(&here).unwrap();
+    let next = DirectoryId::read(&other).unwrap();
+    let place = Place::folder(&here);
+    let mut b = Browser::default();
+    let target = b.new_window(place.clone());
+    assert!(b.observe_directory(target, &place, id));
+    b.tab_mut(target).unwrap().visit(Place::folder(&other));
+    assert!(!b.observe_directory(target, &place, id));
+    assert!(b.observe_directory(target, &Place::folder(&other), next));
+    assert!(b.tab_mut(target).unwrap().go_back());
+    assert!(b.tab_mut(target).unwrap().expected_directory().is_none());
+    assert!(b.observe_directory(target, &place, id));
+    assert!(b.tab_mut(target).unwrap().go_forward());
+    assert!(b.tab_mut(target).unwrap().expected_directory().is_none());
+    assert!(b.tab_mut(target).unwrap().go_back());
+    assert!(b.observe_directory(target, &place, id));
+    b.tab_mut(target).unwrap().visit(place.clone());
+    assert!(b.tab_mut(target).unwrap().expected_directory().is_none());
+    assert!(b.observe_directory(target, &place, id));
+    assert_eq!(b.locate(place.clone(), Selection::new()), target);
+    assert!(b.tab_mut(target).unwrap().expected_directory().is_none());
+    assert!(b.observe_directory(target, &place, id));
+    let unrelated = [(other, root.path().join("away"))].into();
+    b.moved(&unrelated, |p| Place::folder(p));
+    assert_eq!(b.tab_mut(target).unwrap().expected_directory(), Some(id));
+    fs::rename(&here, &moved).unwrap();
+    b.moved(&[(here, moved.clone())].into(), |p| Place::folder(p));
+    assert_eq!(b.tab_mut(target).unwrap().place, Place::folder(&moved));
+    assert!(b.tab_mut(target).unwrap().expected_directory().is_none());
+    assert!(!b.observe_directory(target, &place, id));
+    assert!(b.observe_directory(target, &Place::folder(moved), id));
+}
+
+#[test]
 fn history_clears_stale_selection_and_branches_after_back() {
     let mut b = Browser::default();
     let t = b.new_window(Place::Home);

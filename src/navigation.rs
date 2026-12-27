@@ -1,7 +1,7 @@
 //! Browser operations are independent of GTK. One frontmost window is the
 //! preferred recipient, but an existing directory in either pane wins.
 use crate::{
-    fs_ops::{EntryId, trash::Entry},
+    fs_ops::{DirectoryId, EntryId, trash::Entry},
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,10 @@ pub struct Tab {
     pub selected: Selection,
     #[serde(skip)]
     pub query: String,
+    // A guard for rereads, never an authority for file operations. Keep it
+    // with the tab across pane rebuilds, but not across login sessions.
+    #[serde(skip)]
+    observed_directory: Option<DirectoryId>,
     #[serde(skip)]
     back: VecDeque<Place>,
     #[serde(skip)]
@@ -173,11 +177,20 @@ impl Tab {
             show_hidden: false,
             selected: Selection::new(),
             query: String::new(),
+            observed_directory: None,
             back: VecDeque::new(),
             forward: Vec::new(),
         }
     }
+    pub fn expected_directory(&self) -> Option<DirectoryId> {
+        self.observed_directory
+    }
+    /// Start fresh after a deliberate navigation, refresh or published move.
+    pub fn forget_directory(&mut self) {
+        self.observed_directory = None;
+    }
     fn replace(&mut self, next: Place) -> Place {
+        self.forget_directory();
         self.selected.clear();
         self.query.clear();
         std::mem::replace(&mut self.place, next)
@@ -191,6 +204,7 @@ impl Tab {
             }
             self.forward.clear();
         } else {
+            self.forget_directory();
             self.query.clear()
         }
     }
@@ -494,6 +508,9 @@ impl Browser {
                 && let Some(to) = mapped(path)
             {
                 *place = folder(&to);
+                true
+            } else {
+                false
             }
         };
         for window in &mut self.windows {
@@ -509,9 +526,11 @@ impl Browser {
                             .map(|(p, selection)| (mapped(&p).unwrap_or(p), selection))
                             .collect();
                     }
-                    rebase(&mut tab.place);
+                    if rebase(&mut tab.place) {
+                        tab.forget_directory();
+                    }
                     for place in tab.back.iter_mut().chain(&mut tab.forward) {
-                        rebase(place)
+                        rebase(place);
                     }
                 }
             }
@@ -594,6 +613,28 @@ impl Browser {
             .iter_mut()
             .find(|t| t.id == target.tab)
     }
+    /// Accept only a reply for the tab still visible in that pane. Reject
+    /// old reads after a tab switch, split, relocation or directory change.
+    pub fn observe_directory(&mut self, target: Target, place: &Place, id: DirectoryId) -> bool {
+        let Some(pane) = self
+            .window_mut(target.window)
+            .and_then(|window| window.panes.get_mut(target.pane))
+        else {
+            return false;
+        };
+        let tab = pane.tab_mut();
+        if tab.id != target.tab
+            || &tab.place != place
+            || place.path().is_none()
+            || tab
+                .observed_directory
+                .is_some_and(|previous| previous != id)
+        {
+            return false;
+        }
+        tab.observed_directory = Some(id);
+        true
+    }
     pub fn find_place(&self, place: &Place) -> Option<Target> {
         let priority = self.active.and_then(|id| self.window(id));
         for w in priority
@@ -631,6 +672,7 @@ impl Browser {
             let tab = w.pane_mut().tab_mut();
             tab.place = place;
             tab.reveal_selection(selection);
+            tab.forget_directory();
         }
         target
     }

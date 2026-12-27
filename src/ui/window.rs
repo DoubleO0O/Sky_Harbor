@@ -791,6 +791,9 @@ impl Desktop {
     pub(super) fn refresh(&self, id: Id) {
         self.refresh_devices();
         if let Some(t) = self.target(id) {
+            if let Some(tab) = self.browser.borrow_mut().tab_mut(t) {
+                tab.forget_directory();
+            }
             self.render(id, t.pane)
         }
     }
