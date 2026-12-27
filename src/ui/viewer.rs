@@ -16,6 +16,59 @@ enum Page {
     Picture(Frame, bool),
 }
 
+// WordChar may measure an entire unbroken word before wrapping. On a
+// long enough line the layout coordinates can overflow, hiding its middle.
+// Limit that work per paragraph, without inserting bytes into copied text.
+const CHAR_WRAP_BYTES: usize = 16 * 1024;
+
+fn long_paragraphs(text: &str) -> Vec<std::ops::Range<i32>> {
+    let mut ranges = Vec::new();
+    if text.len() < CHAR_WRAP_BYTES {
+        return ranges;
+    }
+    // GtkTextBuffer counts characters, including both halves of CRLF.
+    // The preview loader limits the entire input to 256 KiB.
+    let mut start = 0;
+    for paragraph in text.split(['\n', '\r', '\u{2029}']) {
+        let end = start + paragraph.chars().count() as i32;
+        if paragraph.len() >= CHAR_WRAP_BYTES {
+            ranges.push(start..end);
+        }
+        start = end + 1;
+    }
+    ranges
+}
+
+fn show_text(view: &gtk::TextView, text: &str) {
+    let buffer = view.buffer();
+    buffer.set_text(text);
+    let ranges = long_paragraphs(text);
+    if ranges.is_empty() {
+        return;
+    }
+    let tag = gtk::TextTag::builder()
+        .wrap_mode(gtk::WrapMode::Char)
+        .build();
+    if !buffer.tag_table().add(&tag) {
+        view.set_wrap_mode(gtk::WrapMode::Char);
+        return;
+    }
+    for range in ranges {
+        let start = buffer.iter_at_offset(range.start);
+        let end = buffer.iter_at_offset(range.end);
+        buffer.apply_tag(&tag, &start, &end);
+    }
+}
+
+fn preview_size(length: u64) -> String {
+    let size = bytes(length);
+    if length < 1024 {
+        size
+    } else {
+        format!("{size}（{length} B）")
+    }
+}
+
 pub(super) fn texture(frame: Frame) -> gdk::Texture {
     gdk::MemoryTexture::new(
         frame.width as i32,
@@ -118,7 +171,7 @@ impl Viewer {
                     .right_margin(30)
                     .pixels_below_lines(3)
                     .build();
-                view.buffer().set_text(&text);
+                show_text(&view, &text);
                 self.content.append(&scroll(&view));
                 "UTF-8  ·  纯文本"
             }
@@ -200,7 +253,7 @@ impl Desktop {
             bar.append(&title);
             bar.append(&label("本地预览", "small"));
         }
-        bar.append(&label(&bytes(item.stamp.length), "small"));
+        bar.append(&label(&preview_size(item.stamp.length), "small"));
         let root = column(0);
         if let Some(win) = window.as_ref() {
             let viewer = win.downgrade();
@@ -326,5 +379,40 @@ impl Desktop {
                 }
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_only_long_paragraphs_even_in_a_large_document() {
+        let short = "x".repeat(CHAR_WRAP_BYTES - 1);
+        assert!(long_paragraphs(&short).is_empty());
+        assert!(long_paragraphs(&format!("{short}\r\n{short}")).is_empty());
+        let ranges = long_paragraphs(&format!("{short}x"));
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..CHAR_WRAP_BYTES as i32);
+    }
+
+    #[test]
+    fn tag_offsets_follow_characters_across_empty_and_multibyte_lines() {
+        let first = "船".repeat(6000);
+        let second = "🚢".repeat(4096);
+        let text = format!("あ🚢\r\n\n港\u{2029}{first}\r\n{second}\n尾");
+        assert_eq!(long_paragraphs(&text), [7..6007, 6009..10105]);
+    }
+
+    #[test]
+    fn display_exact_lengths_when_rounded_limits_look_identical() {
+        assert_eq!(preview_size(0), "0 B");
+        assert_eq!(preview_size(1023), "1023 B");
+        assert_eq!(preview_size(1024), "1.0 KiB（1024 B）");
+        for limit in [256 * 1024, 32 * 1024 * 1024] {
+            assert_eq!(bytes(limit), bytes(limit + 1));
+            assert_ne!(preview_size(limit), preview_size(limit + 1));
+            assert!(preview_size(limit + 1).contains(&format!("{} B", limit + 1)));
+        }
     }
 }
