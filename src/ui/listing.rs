@@ -7,7 +7,7 @@ use gtk::{
 };
 use sky_harbor::{
     catalog::{
-        Catalog,
+        Catalog, labels,
         scan::{self, Filter, Item, Kind},
     },
     devices::Inventory,
@@ -39,6 +39,7 @@ impl FileRow {
 
 enum ResultPart {
     Directory(DirectoryId, Option<std::os::fd::OwnedFd>),
+    Labels(labels::Report),
     Items(Vec<FileRow>),
     Done(Result<usize, Failure>),
 }
@@ -50,7 +51,6 @@ fn read(
     control: &Control,
     sink: &SyncSender<ResultPart>,
 ) -> Result<usize, Failure> {
-    let look = catalog.lookup();
     let mut failures = 0;
     let send = |batch: Vec<FileRow>| {
         !control.is_cancelled() && sink.send(ResultPart::Items(batch)).is_ok()
@@ -85,26 +85,16 @@ fn read(
             return Ok(stats.inaccessible);
         }
         Place::Label(id) => {
-            for path in catalog.paths(id) {
-                if path.starts_with(trash.root()) {
-                    continue;
-                }
-                if control.is_cancelled() {
-                    break;
-                }
-                match Item::read(path.to_owned(), &look) {
-                    Ok(item) if item.tags.iter().any(|tag| tag.id == id) => {
-                        batch.push(FileRow::new(item, None))
-                    }
-                    Ok(_) => failures += 1,
-                    Err(_) => failures += 1,
-                }
-                if batch.len() >= 128 && !send(std::mem::take(&mut batch)) {
-                    break;
-                }
-            }
+            let report = labels::scan(&catalog, id, trash.root(), control, |item| {
+                batch.push(FileRow::new(item, None));
+                batch.len() < 128 || send(std::mem::take(&mut batch))
+            })?;
+            failures = report.skipped;
+            sink.send(ResultPart::Labels(report))
+                .map_err(|_| Failure::Cancelled)?;
         }
         Place::Trash => {
+            let look = catalog.lookup();
             for entry in trash.entries()? {
                 if control.is_cancelled() {
                     break;
@@ -429,6 +419,9 @@ fn stats(ui: &PaneUi, selection: &gtk::MultiSelection, miss: usize) {
     if miss > 0 {
         text.push_str(&format!("    ·    {miss} 项不可访问"))
     }
+    if ui.manual_refresh.get() {
+        text.push_str("  ·  部分位置无法自动更新，请按 F5");
+    }
     ui.status.set_text(&text);
 }
 
@@ -598,6 +591,7 @@ impl Desktop {
         let place = tab.place.clone();
         let hidden = tab.show_hidden;
         let mut watch = None;
+        let mut label_watch = None;
         let empty = match tab.place {
             Place::Trash => "回收站是空的",
             Place::Label(_) => "没有匹配此标签的项目",
@@ -629,6 +623,10 @@ impl Desktop {
                     Ok(ResultPart::Directory(id, fd)) => {
                         p.directory.set(Some(id));
                         watch = fd;
+                    }
+                    Ok(ResultPart::Labels(report)) => {
+                        p.manual_refresh.set(report.incomplete);
+                        label_watch = report.watch;
                     }
                     Ok(ResultPart::Items(rows)) => {
                         binding.set(true);
@@ -716,6 +714,8 @@ impl Desktop {
                                 skipped,
                             }
                             .start(fd)
+                        } else if let Some(watch) = label_watch.take() {
+                            watch::label_updates(weak.clone(), &p, target, generation, watch);
                         } else if !searching && place.path().is_some() {
                             p.status.set_text(&format!(
                                 "{}  ·  无法自动更新，请按 F5",

@@ -1,4 +1,5 @@
 //! Local labels bind to an observed object, never to its name alone.
+pub mod labels;
 pub mod scan;
 use crate::{
     devices::Inventory,

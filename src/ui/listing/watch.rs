@@ -1,4 +1,4 @@
-//! A single nonblocking inotify subscription per visible, ordinary directory.
+//! A single nonblocking inotify source per visible directory or label filter.
 //! Watch before enumerating. Consume after enumeration, so an external move
 //! between two streaming batches cannot leave a stale row behind.
 use super::{FileRow, stats};
@@ -339,6 +339,64 @@ impl Live {
             super::reveal(&view, chosen.minimum().min(selection.n_items() - 1), true);
         }
     }
+}
+
+// One relevant event invalidates the filtered snapshot. Coalesce until it
+// is safe to hand the next scan to the listing worker. PaneUi::stop removes
+// either source, and a new generation never consumes an old notification.
+pub(super) fn label_updates(
+    desktop: Weak<Desktop>,
+    pane: &Rc<PaneUi>,
+    target: Target,
+    generation: u64,
+    watch: sky_harbor::catalog::labels::Watch,
+) {
+    let panel = Rc::downgrade(pane);
+    let source = glib::source::unix_fd_add_local(
+        watch.as_raw_fd(),
+        IOCondition::IN | IOCondition::ERR | IOCondition::HUP,
+        move |_, condition| {
+            let Some(p) = panel.upgrade() else {
+                return ControlFlow::Break;
+            };
+            if p.serial.get() != generation {
+                return ControlFlow::Break;
+            }
+            let changed = if condition.intersects(IOCondition::ERR | IOCondition::HUP) {
+                None
+            } else {
+                watch.changed().ok()
+            };
+            if changed == Some(false) {
+                return ControlFlow::Continue;
+            }
+            if changed.is_none() {
+                p.watch.take();
+                p.manual_refresh.set(true);
+                p.status.set_text("自动更新已停止，请按 F5 重新核对");
+                return ControlFlow::Break;
+            }
+            let panel = panel.clone();
+            let desktop = desktop.clone();
+            let timer = glib::timeout_add_local(Duration::from_millis(155), move || {
+                let (Some(d), Some(p)) = (desktop.upgrade(), panel.upgrade()) else {
+                    return ControlFlow::Break;
+                };
+                if p.serial.get() != generation {
+                    return ControlFlow::Break;
+                }
+                if d.queue.borrow().busy() || p.busy.is_spinning() || p.holding_row() {
+                    return ControlFlow::Continue;
+                }
+                p.watch.take();
+                d.reload_pane(target.window, target.pane);
+                ControlFlow::Break
+            });
+            p.watch.replace(Some(timer));
+            ControlFlow::Break
+        },
+    );
+    pane.watch.replace(Some(source));
 }
 
 #[cfg(test)]

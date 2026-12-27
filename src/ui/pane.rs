@@ -31,6 +31,7 @@ pub(super) struct PaneUi {
     pub selection_revision: Cell<u64>,
     pub directory: Cell<Option<DirectoryId>>,
     pub watch: RefCell<Option<glib::SourceId>>,
+    pub manual_refresh: Cell<bool>,
     pub task: RefCell<Control>,
     pub serial: Cell<u64>,
     pub busy: gtk::Spinner,
@@ -69,6 +70,7 @@ impl PaneUi {
     pub fn stop(&self) {
         self.home_capacities.take();
         self.pending_row.take();
+        self.manual_refresh.set(false);
         if let Some(source) = self.watch.take() {
             source.remove()
         }
@@ -328,6 +330,7 @@ impl Desktop {
             selection_revision: Cell::new(0),
             directory: Cell::default(),
             watch: RefCell::default(),
+            manual_refresh: Cell::new(false),
             serial: Cell::new(0),
             task: RefCell::default(),
             view: RefCell::default(),
