@@ -60,6 +60,20 @@ fn show_text(view: &gtk::TextView, text: &str) {
     }
 }
 
+// Some Wayland clients ask for unqualified text/plain even when a UTF-8
+// flavor is available. Offer the same bytes for both instead of relying on
+// locale conversion. The string value serves in-process GTK consumers.
+fn selected_text(buffer: &gtk::TextBuffer) -> Option<gdk::ContentProvider> {
+    let (start, end) = buffer.selection_bounds()?;
+    let text = buffer.text(&start, &end, false);
+    let bytes = glib::Bytes::from_owned(text.as_bytes().to_vec());
+    Some(gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &bytes),
+        gdk::ContentProvider::for_bytes("text/plain", &bytes),
+        gdk::ContentProvider::for_value(&text.as_str().to_value()),
+    ]))
+}
+
 fn preview_size(length: u64) -> String {
     let size = bytes(length);
     if length < 1024 {
@@ -171,6 +185,14 @@ impl Viewer {
                     .right_margin(30)
                     .pixels_below_lines(3)
                     .build();
+                view.connect_copy_clipboard(|view| {
+                    view.stop_signal_emission_by_name("copy-clipboard");
+                    if let Some(content) = selected_text(&view.buffer())
+                        && view.clipboard().set_content(Some(&content)).is_err()
+                    {
+                        view.error_bell();
+                    }
+                });
                 show_text(&view, &text);
                 self.content.append(&scroll(&view));
                 "UTF-8  ·  纯文本"
@@ -402,6 +424,31 @@ mod tests {
         let second = "🚢".repeat(4096);
         let text = format!("あ🚢\r\n\n港\u{2029}{first}\r\n{second}\n尾");
         assert_eq!(long_paragraphs(&text), [7..6007, 6009..10105]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated graphical GTK session"]
+    fn selected_text_preserves_utf8_for_both_mime_types() {
+        gtk::init().expect("test requires a graphical session");
+        let buffer = gtk::TextBuffer::new(None);
+        let expected = "港口\t🚢\r\n第二行\u{2029}";
+        buffer.set_text(&format!("x{expected}y"));
+        assert!(selected_text(&buffer).is_none());
+        let end = buffer.iter_at_offset(buffer.char_count() - 1);
+        buffer.select_range(&end, &buffer.iter_at_offset(1));
+        let provider = selected_text(&buffer).unwrap();
+        buffer.set_text("different preview");
+
+        let value = provider.value(String::static_type()).unwrap();
+        assert_eq!(value.get::<String>().unwrap(), expected);
+        for mime in ["text/plain", "text/plain;charset=utf-8"] {
+            let out = gtk::gio::MemoryOutputStream::new_resizable();
+            glib::MainContext::default()
+                .block_on(provider.write_mime_type_future(mime, &out, glib::Priority::DEFAULT))
+                .unwrap();
+            out.close(gtk::gio::Cancellable::NONE).unwrap();
+            assert_eq!(out.steal_as_bytes().as_ref(), expected.as_bytes());
+        }
     }
 
     #[test]
