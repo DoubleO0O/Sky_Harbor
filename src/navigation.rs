@@ -194,6 +194,19 @@ impl Tab {
             self.query.clear()
         }
     }
+    /// Explicit file locations must be visible in the receiving tab.
+    /// A hidden parent does not make a visible leaf hidden. Do not call
+    /// this for refreshed selections after Ctrl+H.
+    pub fn reveal_selection(&mut self, selection: Selection) {
+        self.query.clear();
+        if selection.keys().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        }) {
+            self.show_hidden = true;
+        }
+        self.selected = selection;
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -616,9 +629,8 @@ impl Browser {
             w.focus(target.pane);
             w.pane_mut().activate(target.tab);
             let tab = w.pane_mut().tab_mut();
-            tab.query.clear();
             tab.place = place;
-            tab.selected = selection;
+            tab.reveal_selection(selection);
         }
         target
     }

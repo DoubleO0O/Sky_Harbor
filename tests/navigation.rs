@@ -70,6 +70,44 @@ fn opening_preserves_public_file_names_and_rejects_special_or_broken_targets() {
 }
 
 #[test]
+fn explicit_file_locations_reveal_hidden_leaf_names_in_the_target_tab_only() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join(".private");
+    fs::create_dir(&dir).unwrap();
+    let visible = dir.join("ordinary.txt");
+    let hidden = dir.join(OsString::from_vec(b".raw-\xff".to_vec()));
+    for file in [&visible, &hidden] {
+        fs::write(file, "contents").unwrap();
+    }
+    let selection = |files: Vec<PathBuf>| {
+        let mut found = Locations::inspect(files, false);
+        assert!(found.missing.is_empty());
+        let (parent, items) = found.groups.pop().unwrap();
+        assert_eq!(parent, dir);
+        items
+    };
+    let mut browser = Browser::default();
+    let place = Place::folder(&dir);
+    let target = browser.locate(place.clone(), selection(vec![visible.clone()]));
+    assert!(!browser.tab_mut(target).unwrap().show_hidden);
+    let other = browser.new_tab(target.window, Place::Home).unwrap();
+    browser.tab_mut(target).unwrap().query = "unrelated".into();
+    let items = selection(vec![visible.clone(), hidden.clone()]);
+    assert_eq!(browser.locate(place.clone(), items.clone()), target);
+    let tab = browser.tab_mut(target).unwrap();
+    assert!(tab.show_hidden);
+    assert!(tab.query.is_empty());
+    assert_eq!(tab.selected, items);
+    assert_eq!(
+        tab.selected[&hidden].entry(),
+        EntryId::read(&hidden).unwrap()
+    );
+    assert!(!browser.tab_mut(other).unwrap().show_hidden);
+    assert_eq!(browser.locate(place, selection(vec![visible])), target);
+    assert!(browser.tab_mut(target).unwrap().show_hidden);
+}
+
+#[test]
 fn locate_binds_each_selected_file_to_the_generation_seen_by_the_worker() {
     let dir = tempdir().unwrap();
     let file = dir.path().join(OsString::from_vec(b"raw-\xff".to_vec()));

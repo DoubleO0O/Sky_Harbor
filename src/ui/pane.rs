@@ -665,7 +665,7 @@ impl Desktop {
                         let dest = d.inventory.borrow().folder(p);
                         if let Some(tab) = d.browser.borrow_mut().tab_mut(t) {
                             tab.visit(dest);
-                            tab.selected = select.into_iter().collect();
+                            tab.reveal_selection(select.into_iter().collect());
                         }
                         d.render(id, t.pane);
                     }

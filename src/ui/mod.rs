@@ -411,20 +411,12 @@ impl Desktop {
                     };
                     explicit = Some(t.window);
                     if let Some(tab) = browser.tab_mut(t) {
-                        tab.selected = selection;
+                        tab.reveal_selection(selection);
                     }
                     t
                 } else {
                     browser.locate(place, selection)
                 };
-                if let Some(t) = browser.tab_mut(target)
-                    && t.selected.keys().any(|path| {
-                        path.file_name()
-                            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
-                    })
-                {
-                    t.show_hidden = true;
-                }
                 changed.insert(target.window);
             }
         }
