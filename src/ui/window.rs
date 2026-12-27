@@ -923,6 +923,12 @@ impl Desktop {
             }
             (false, false, Key::F9) => self.sidebar_toggle(id),
             (false, false, Key::Escape) if self.ui(id).is_some_and(|ui| ui.hide_drawer()) => (),
+            // Only the key in the address editor cancels its pending paste
+            // or edit. Search buttons still act on the search itself.
+            (false, false, Key::Escape) if p.editing_location() => {
+                self.restore_address(id, &p);
+                p.focus_files();
+            }
             (false, false, Key::Escape) => self.escape(id, t.pane),
             _ if editing => return false,
             (true, false, Key::c) => self.copy(id, false),

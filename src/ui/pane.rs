@@ -53,6 +53,11 @@ impl PaneUi {
                 .is_some_and(|focus| focus.is_ancestor(&self.location))
     }
 
+    fn show_address(&self, address: &str) {
+        self.location.set_text(address);
+        self.location.set_position(-1);
+    }
+
     pub fn accepts_list_focus(&self) -> bool {
         !self.search.is_visible() && !self.editing_location()
     }
@@ -403,8 +408,7 @@ impl Desktop {
             if active && ui.editing_location() {
                 ui.body.grab_focus();
             }
-            ui.location.set_text(&self.display_address(&tab.place));
-            ui.location.set_position(-1);
+            ui.show_address(&self.display_address(&tab.place));
         }
         ui.status.set_text("");
         self.refresh_tabs(id, n);
@@ -560,6 +564,12 @@ impl Desktop {
             self.reload_pane(id, n);
         }
     }
+    pub(super) fn restore_address(&self, id: Id, ui: &PaneUi) {
+        if let Some(place) = self.active_place(id) {
+            ui.show_address(&self.display_address(&place));
+        }
+    }
+
     pub(super) fn escape(&self, id: Id, n: usize) {
         let Some(ui) = self.pane_ui(id, n) else {
             return;
@@ -571,8 +581,8 @@ impl Desktop {
         } else if ui.busy.is_spinning() {
             ui.stop();
             ui.status.set_text("已停止读取");
-        } else if let Some(p) = self.active_place(id) {
-            ui.location.set_text(&self.display_address(&p));
+        } else {
+            self.restore_address(id, &ui);
             if let Some(sel) = ui.selection.borrow().as_ref() {
                 sel.unselect_all();
             }
