@@ -23,6 +23,9 @@ pub struct DirectoryId {
 }
 impl DirectoryId {
     pub fn read(path: &Path) -> io::Result<Self> {
+        Self::open(path).map(|(_, id)| id)
+    }
+    pub(crate) fn open(path: &Path) -> io::Result<(File, Self)> {
         let file = File::from(openat2(
             CWD,
             path,
@@ -30,7 +33,8 @@ impl DirectoryId {
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
         )?);
-        Self::from_fd(&file)
+        let id = Self::from_fd(&file)?;
+        Ok((file, id))
     }
     pub(crate) fn from_fd(file: &File) -> io::Result<Self> {
         let stamp = Stamp::from_metadata(&file.metadata()?);

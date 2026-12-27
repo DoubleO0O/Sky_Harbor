@@ -107,8 +107,9 @@ impl MountSpace {
         }
     }
 
-    fn read(path: &Path, device_readonly: bool) -> Option<Self> {
-        let stat = rustix::fs::statvfs(path).ok()?;
+    fn read(mounts: &mut mounts::Mounts, path: &Path, device_readonly: bool) -> Option<Self> {
+        let directory = mounts.open_root(path)?;
+        let stat = rustix::fs::fstatvfs(&directory).ok()?;
         Some(Self::from_stat(stat, device_readonly))
     }
 }
@@ -131,7 +132,13 @@ impl Inventory {
                 card.available = b.available;
                 card.total = b.total;
                 card == *b
+                    && a.mounts()
+                        .all(|root| self.visible(root) == other.visible(root))
             })
+    }
+
+    fn visible(&self, root: &Path) -> bool {
+        self.mounts.as_ref().is_none_or(|m| m.contains(root))
     }
 
     pub(crate) fn matches_mount(&self, path: &Path, id: crate::fs_ops::DirectoryId) -> bool {
@@ -167,14 +174,18 @@ impl Inventory {
     }
 
     pub fn discover() -> io::Result<Self> {
-        let mounts = mounts::Mounts::capture()?;
+        let mut mounts = mounts::Mounts::capture()?;
         let out=process::run(Command::new("/usr/bin/lsblk").env("LC_ALL","C").args(["--json","--bytes","--output",
             "NAME,PATH,TYPE,PKNAME,LABEL,UUID,FSTYPE,MOUNTPOINTS,MODEL,SIZE,TRAN,RM,RO,HOTPLUG,SERIAL"]),
             &Control::default(),Duration::from_secs(5),4*1024*1024)?;
         let mut result = Self::parse(&out)?;
         for volume in &mut result.volumes {
+            // A hidden alias also makes a device-wide operation unsafe.
+            for root in &volume.other_mounts {
+                drop(mounts.open_root(root));
+            }
             if let Some(path) = &volume.mount
-                && let Some(space) = MountSpace::read(path, volume.readonly)
+                && let Some(space) = MountSpace::read(&mut mounts, path, volume.readonly)
             {
                 volume.total = space.total;
                 volume.available = Some(space.available);
@@ -185,7 +196,7 @@ impl Inventory {
             .volumes
             .iter()
             .any(|v| v.mount.as_deref() == Some(Path::new("/")))
-            && let Some(space) = MountSpace::read(Path::new("/"), false)
+            && let Some(space) = MountSpace::read(&mut mounts, Path::new("/"), false)
         {
             result.volumes.insert(
                 0,
@@ -315,8 +326,7 @@ impl Inventory {
             return false;
         }
         let Some(v) = volume else { return true };
-        if !self.unambiguous(&v.uuid) || self.mounts.as_ref().is_some_and(|m| !m.contains(&v.root))
-        {
+        if !self.unambiguous(&v.uuid) || !self.visible(&v.root) {
             return false;
         }
         // More than one filesystem can be stacked at the same mountpoint.
@@ -339,7 +349,7 @@ impl Inventory {
     /// Revalidate the clicked device or a completed mount against a fresh
     /// inventory. A stale card must not navigate to a replacement filesystem.
     pub fn confirmed_root(&self, expected: &Volume, root: &Path) -> Option<Place> {
-        if expected.mount.as_deref().is_some_and(|old| old != root) {
+        if !self.visible(root) || expected.mount.as_deref().is_some_and(|old| old != root) {
             return None;
         }
         let mut matches = self.volumes.iter().filter(|v| v.mounted_at(root));
@@ -383,6 +393,7 @@ impl Inventory {
         })?;
         (volume.removable
             && expected.removable
+            && volume.mounts().all(|root| self.visible(root))
             && volume.uuid.as_ref().is_some_and(|u| self.unambiguous(u))
             && !self.volumes.iter().any(|v| {
                 let shared_mount =

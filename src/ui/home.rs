@@ -156,19 +156,20 @@ fn drive_name(v: &Volume) -> String {
     }
 }
 
-fn drive_state(v: &Volume) -> &'static str {
-    if v.mount.is_none() {
-        "未挂载"
-    } else if v.readonly {
-        "只读"
-    } else {
-        "已挂载"
-    }
+fn drive_state(inv: &Inventory, v: &Volume) -> (Option<Place>, &'static str) {
+    let Some(root) = &v.mount else {
+        return (None, "未挂载");
+    };
+    let Some(place) = inv.confirmed_root(v, root) else {
+        return (None, "挂载位置待核对");
+    };
+    (Some(place), if v.readonly { "只读" } else { "已挂载" })
 }
 
 // These handles belong to one rendered home page. The inventory index is
 // valid only while the layout (including device order and identity) matches.
 pub(super) struct DriveCapacity {
+    state: &'static str,
     index: usize,
     button: gtk::Button,
     bar: gtk::ProgressBar,
@@ -211,7 +212,7 @@ impl DriveCapacity {
         self.button.set_tooltip_text(Some(&format!(
             "{} · {}\n{detail}",
             drive_name(v),
-            drive_state(v)
+            self.state
         )));
     }
 }
@@ -459,19 +460,15 @@ impl Desktop {
             );
             b.set_hexpand(true);
             b.add_css_class("side-button");
-            if let Some(path) = &v.mount {
-                links.push((inv.folder(path), b.clone()));
+            let (target, state) = drive_state(&inv, v);
+            let hint = if let (Some(place), Some(root)) = (target, &v.mount) {
+                links.push((place, b.clone()));
+                printable(root)
             } else {
-                b.add_css_class("unmounted")
-            }
-            b.set_tooltip_text(Some(&format!(
-                "{} · {}",
-                v.name,
-                v.mount
-                    .as_deref()
-                    .map(printable)
-                    .unwrap_or_else(|| "未挂载".into())
-            )));
+                b.add_css_class("unmounted");
+                state.to_owned()
+            };
+            b.set_tooltip_text(Some(&format!("{} · {hint}", v.name)));
             line.append(&b);
             if inv.can_manage(v) && v.mount.is_some() {
                 line.append(&self.eject(id, v.clone()))
@@ -617,6 +614,8 @@ impl Desktop {
         }
         page.append(&folders);
         let mut capacities = Vec::with_capacity(inv.volumes.len());
+        let mut mounted = 0;
+        let mut pending = 0;
         for external in [false, true] {
             page.append(&label(
                 if external {
@@ -652,12 +651,19 @@ impl Desktop {
                 let info = column(7);
                 let top = row(5);
                 top.append(&short(&drive_name(v), "tile-name"));
+                let (place, state) = drive_state(&inv, v);
                 top.append(&label(
-                    drive_state(v),
-                    if v.mount.is_some() { "online" } else { "muted" },
+                    state,
+                    if place.is_some() { "online" } else { "muted" },
                 ));
+                if place.is_some() {
+                    mounted += 1;
+                } else if v.mount.is_some() {
+                    pending += 1;
+                }
                 info.append(&top);
                 let capacity = DriveCapacity {
+                    state,
                     index,
                     button: b.clone(),
                     bar: gtk::ProgressBar::new(),
@@ -726,8 +732,11 @@ impl Desktop {
         add.set_width_request(180);
         cloud.append(&add);
         page.append(&cloud);
-        let count = inv.volumes.iter().filter(|v| v.mount.is_some()).count();
-        ui.status.set_text(&format!("已挂载 {count} 个卷"));
+        let mut status = format!("已挂载 {mounted} 个卷");
+        if pending > 0 {
+            status.push_str(&format!("  ·  {pending} 个位置待核对"));
+        }
+        ui.status.set_text(&status);
         ui.content(&scroll(&page));
         ui.home_capacities.replace(capacities);
     }
@@ -853,6 +862,27 @@ fn cloud_address(entry: &Cloud) -> String {
 mod sidebar_tests {
     use super::*;
     use sky_harbor::navigation::VolumeRef;
+
+    #[test]
+    fn overlapping_device_cards_have_no_sidebar_target_or_online_badge() {
+        let inv = Inventory::parse(br#"{"blockdevices":[
+            {"path":"/dev/sdb","type":"disk","tran":"usb","uuid":"one","fstype":"ext4","mountpoints":["/dock"]},
+            {"path":"/dev/sdc","type":"disk","tran":"usb","uuid":"two","fstype":"ext4","mountpoints":["/dock"]}
+        ]}"#).unwrap();
+        assert_eq!(inv.volumes.len(), 2);
+        for v in &inv.volumes {
+            assert_eq!(drive_state(&inv, v), (None, "挂载位置待核对"));
+            assert!(!inv.can_manage(v));
+        }
+        let mut clear = inv;
+        clear.volumes.pop();
+        let v = &clear.volumes[0];
+        assert_eq!(
+            drive_state(&clear, v),
+            (Some(clear.folder("/dock")), "已挂载")
+        );
+        assert!(clear.can_manage(v));
+    }
 
     #[test]
     #[ignore = "requires a dedicated graphical GTK session"]

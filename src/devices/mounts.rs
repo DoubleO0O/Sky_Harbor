@@ -59,6 +59,20 @@ impl Mounts {
         }
     }
 
+    /// A mount can still be listed under a parent that has been covered.
+    /// Keep the invalidation, but never retain an open volume in the inventory.
+    pub(super) fn open_root(&mut self, root: &Path) -> Option<File> {
+        let entry = self.points.get_mut(root)?;
+        let expected = (*entry)?;
+        match crate::fs_ops::DirectoryId::open(root) {
+            Ok((file, id)) if id.mount == expected => Some(file),
+            _ => {
+                *entry = None;
+                None
+            }
+        }
+    }
+
     pub(super) fn contains(&self, root: &Path) -> bool {
         self.points.get(root).is_some_and(Option::is_some)
     }
@@ -183,5 +197,87 @@ mod tests {
         assert!(!table.matches(root, id));
         assert!(table.events.lock().unwrap().is_none());
         assert!(!table.current());
+    }
+
+    #[test]
+    fn a_listed_mount_must_resolve_to_its_own_directory_descriptor() {
+        let mut table = Mounts::capture().unwrap();
+        let root = Path::new("/");
+        let file = table.open_root(root).unwrap();
+        let actual = DirectoryId::from_fd(&file).unwrap().mount;
+        assert_eq!(table.points[root], Some(actual));
+        assert!(rustix::fs::fstatvfs(&file).is_ok());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let id = DirectoryId::read(&path).unwrap().mount;
+        table.points.insert(path.clone(), Some(id ^ 1));
+        assert!(table.open_root(&path).is_none());
+        assert!(!table.contains(&path));
+        assert_eq!(enclosing(&table.points, &path.join("file")), None);
+        let missing = path.join("missing");
+        table.points.insert(missing.clone(), Some(id));
+        assert!(table.open_root(&missing).is_none());
+        assert!(!table.contains(&missing));
+        assert!(table.contains(root));
+    }
+
+    fn with_mounts(points: &str) -> crate::devices::Inventory {
+        let mut inventory = crate::devices::Inventory::parse(
+            br#"{"blockdevices":[
+                {"path":"/dev/sdb","type":"disk","tran":"usb","serial":"card",
+                 "uuid":"first","fstype":"ext4","mountpoints":["/dock","/alias/dock"]}
+            ]}"#,
+        )
+        .unwrap();
+        let table = format!("5 1 8:0 / / rw - ext4 /dev/a rw\n{points}");
+        inventory.mounts = Some(
+            Mounts {
+                points: parse(table.as_bytes()).unwrap(),
+                events: Mutex::new(None),
+            }
+            .into(),
+        );
+        inventory
+    }
+
+    const MOUNTED: &str = "6 5 8:16 / /dock rw - ext4 /dev/sdb rw\n\
+        7 5 8:16 / /alias/dock rw - ext4 /dev/sdb rw\n";
+
+    #[test]
+    fn device_actions_follow_mount_visibility_even_when_lsblk_is_unchanged() {
+        let clear = with_mounts(MOUNTED);
+        let card = &clear.volumes[0];
+        let root = Path::new("/dock");
+        assert!(clear.can_manage(card));
+        assert_eq!(clear.confirmed_root(card, root), Some(clear.folder(root)));
+        let elsewhere = with_mounts(&format!(
+            "{MOUNTED}10 5 0:9 / /elsewhere rw - tmpfs tmpfs rw\n"
+        ));
+        assert!(elsewhere.same_layout(&clear));
+        for next in [
+            with_mounts(&format!("{MOUNTED}8 6 0:3 / /dock rw - tmpfs tmpfs rw\n")),
+            with_mounts("7 5 8:16 / /alias/dock rw - ext4 /dev/sdb rw\n"),
+        ] {
+            assert_eq!(next.volumes, clear.volumes);
+            assert!(next.confirmed_root(card, root).is_none());
+            assert!(!next.can_manage(card));
+            assert!(!clear.same_layout(&next));
+            assert!(!next.same_layout(&clear));
+        }
+    }
+
+    #[test]
+    fn hidden_secondary_mount_blocks_eject_but_keeps_a_verified_primary_root() {
+        let clear = with_mounts(MOUNTED);
+        let hidden = with_mounts(&format!(
+            "{MOUNTED}8 7 0:3 / /alias/dock ro - tmpfs tmpfs ro\n"
+        ));
+        let card = &clear.volumes[0];
+        let root = Path::new("/dock");
+        assert!(hidden.online(&clear.folder(root)));
+        assert_eq!(hidden.confirmed_root(card, root), Some(clear.folder(root)));
+        assert!(!hidden.online(&clear.folder("/alias/dock")));
+        assert!(!hidden.can_manage(card));
+        assert!(!clear.same_layout(&hidden));
     }
 }
