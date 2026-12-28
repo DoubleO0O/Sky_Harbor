@@ -632,6 +632,76 @@ fn login_snapshot_copies_only_persisted_fields_and_keeps_volume_identity() {
 }
 
 #[test]
+fn local_resume_keeps_the_live_home_and_remaps_colliding_saved_ids() {
+    let mut live = Browser::default();
+    let home = live.new_window(Place::Home);
+    live.tab_mut(home).unwrap().visit(Place::Trash);
+    assert!(live.tab_mut(home).unwrap().go_back());
+    let closed = live.new_tab(home.window, Place::Home).unwrap();
+    assert_eq!(
+        live.window_mut(home.window)
+            .unwrap()
+            .close_tab(0, closed.tab),
+        CloseTab::Closed
+    );
+    live.resume_on_launch = true;
+    live.mirror_locate = true;
+    live.labels_expanded = false;
+
+    let mut previous = Browser::default();
+    let first = previous.new_window(Place::Trash);
+    assert_eq!(home, first);
+    previous.new_tab(first.window, Place::Home).unwrap();
+    previous.toggle_split(first.window).unwrap();
+    let second = previous.new_window(Place::Trash);
+    previous.tab_mut(second).unwrap().show_hidden = true;
+    previous.active = Some(first.window);
+
+    let ids = live.resume_beside_home(&previous).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(live.active, Some(ids[0]));
+    assert_eq!(live.resolve(home.window), Some(home));
+    let restored = live.window(ids[0]).unwrap();
+    assert_eq!(restored.active, 1);
+    assert_eq!(restored.panes[0].current, 1);
+    assert_eq!(restored.panes[0].tabs[0].place, Place::Trash);
+    assert!(live.window(ids[1]).unwrap().pane().tab().show_hidden);
+    assert!(live.resume_on_launch && live.mirror_locate && !live.labels_expanded);
+    assert!(live.tab_mut(home).unwrap().go_forward());
+    assert!(live.window_mut(home.window).unwrap().pane_mut().reopen());
+    assert_eq!(live.resolve(home.window), Some(closed));
+    live.new_window(Place::Home);
+    live.validate().unwrap();
+    assert_eq!(previous.resolve(second.window), Some(second));
+}
+
+#[test]
+fn local_resume_refuses_an_extra_window_without_partially_importing_tabs() {
+    let mut live = Browser::default();
+    let home = live.new_window(Place::Home);
+    let mut previous = Browser::default();
+    for _ in 0..64 {
+        previous.new_window(Place::Trash);
+    }
+    previous.validate().unwrap();
+    assert!(live.resume_beside_home(&previous).is_err());
+    assert_eq!(live.replaceable_home(), Some(home));
+    assert_eq!(live.new_tab(home.window, Place::Trash).unwrap().tab, 3);
+    previous.windows.pop();
+    previous.active = Some(previous.windows[0].id);
+    assert!(live.resume_beside_home(&previous).is_err());
+    assert_eq!(live.windows.len(), 1);
+    assert_eq!(live.window(home.window).unwrap().pane().tabs.len(), 2);
+    live.validate().unwrap();
+
+    let mut boundary = Browser::default();
+    boundary.new_window(Place::Home);
+    assert_eq!(boundary.resume_beside_home(&previous).unwrap().len(), 63);
+    assert_eq!(boundary.windows.len(), 64);
+    boundary.validate().unwrap();
+}
+
+#[test]
 fn a_workspace_may_replace_only_a_fresh_home_tab() {
     let mut browser = Browser::default();
     assert_eq!(browser.replaceable_home(), None);

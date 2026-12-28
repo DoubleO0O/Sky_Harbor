@@ -185,21 +185,8 @@ impl Desktop {
         }
     }
     fn vacant_home(&self) -> Option<StartupPage> {
-        let target = self.browser.borrow().replaceable_home()?;
+        let target = self.disposable_home()?;
         let ui = self.ui(target.window)?;
-        let pane = self.pane_ui(target.window, target.pane)?;
-        // An address draft and a dialog exist only in the live UI. Neither
-        // can be recovered from the saved browser after destroying the window.
-        if ui.panels.active()
-            || ui.preview.borrow().is_some()
-            || ui.closing.borrow().is_some()
-            || pane.editing_location()
-            || pane.location.text().as_str() != Place::Home.title()
-            || pane.search.is_visible()
-            || pane.holding_row()
-        {
-            return None;
-        }
         Some(StartupPage {
             target,
             binding: Rc::downgrade(&ui.binding),

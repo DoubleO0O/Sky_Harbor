@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{Desktop, Place, Target};
 use gdk_wayland::WaylandDisplay;
 use gtk::{glib, prelude::*};
 use std::time::{Duration, Instant};
@@ -55,6 +55,25 @@ pub(super) async fn still_serving(display: &WaylandDisplay) -> bool {
 }
 
 impl Desktop {
+    /// A draft and a dialog exist only in the live UI. Neither can be
+    /// recovered from the browser model after destroying the window.
+    pub(super) fn disposable_home(&self) -> Option<Target> {
+        let target = self.browser.borrow().replaceable_home()?;
+        let ui = self.ui(target.window)?;
+        let pane = self.pane_ui(target.window, target.pane)?;
+        if ui.panels.active()
+            || ui.preview.borrow().is_some()
+            || ui.closing.borrow().is_some()
+            || pane.editing_location()
+            || pane.location.text().as_str() != Place::Home.title()
+            || pane.search.is_visible()
+            || pane.holding_row()
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     pub(super) fn cancel_checkpoint(&self) {
         if let Some(pending) = self.checkpoint.take() {
             pending.remove()

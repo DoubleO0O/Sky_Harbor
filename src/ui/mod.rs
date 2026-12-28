@@ -462,28 +462,49 @@ impl Desktop {
             self.alert_busy_queue("请先完成或取消当前文件任务");
             return;
         }
-        let Some(previous) = self.previous.take() else {
+        let Some(mut previous) = self.previous.take() else {
             self.alert_active("没有上一次本地会话");
             return;
         };
-        let can_replace = {
+        let home = {
             let b = self.browser.borrow();
-            b.windows.is_empty() || b.only_home()
+            if !b.windows.is_empty() && !b.only_home() {
+                self.previous.replace(Some(previous));
+                self.alert_active("为保留当前标签页，请在仅打开首页时继续上次会话");
+                return;
+            }
+            previous.resume_on_launch = b.resume_on_launch;
+            previous.mirror_locate = b.mirror_locate;
+            previous.labels_expanded = b.labels_expanded;
+            b.windows.first().map(|w| w.id)
         };
-        if !can_replace {
-            self.previous.replace(Some(previous));
-            self.alert_active("为保留当前标签页，请在仅打开首页时继续上次会话");
-            return;
-        }
-        self.stop_workspace();
-        let old = std::mem::take(&mut *self.windows.borrow_mut());
-        for w in old.values() {
-            w.stop();
-            w.win.destroy()
-        }
-        let ids: Vec<_> = previous.windows.iter().map(|w| w.id).collect();
-        let active = previous.active;
-        self.browser.replace(previous);
+        let ids = if let Some(id) = home
+            && self.disposable_home().is_none()
+        {
+            let imported = self.browser.borrow_mut().resume_beside_home(&previous);
+            let Ok(ids) = imported else {
+                self.previous.replace(Some(previous));
+                self.alert(id, "无法同时保留首页和上次会话，当前窗口未改动");
+                return;
+            };
+            self.stop_workspace();
+            // Remove the old resume button without resetting the address bar.
+            if let Some(pane) = self.pane_ui(id, 0) {
+                self.home_view(id, 0, &pane);
+            }
+            ids
+        } else {
+            self.stop_workspace();
+            let old = std::mem::take(&mut *self.windows.borrow_mut());
+            for w in old.values() {
+                w.stop();
+                w.win.destroy()
+            }
+            let ids = previous.windows.iter().map(|w| w.id).collect();
+            self.browser.replace(previous);
+            ids
+        };
+        let active = self.browser.borrow().active;
         for id in ids {
             self.show(id)
         }

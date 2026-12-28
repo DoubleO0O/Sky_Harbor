@@ -374,6 +374,8 @@ impl Window {
     }
 }
 
+const MAX_SESSION_WINDOWS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Browser {
     version: u16,
@@ -485,7 +487,7 @@ impl Browser {
             && w.pane().tabs.len() == 1 && w.pane().tab().place == Place::Home)
     }
 
-    /// A workspace may discard a startup page only if doing so loses no
+    /// A restore may discard a startup page only if doing so loses no
     /// navigation state. The session checkpoint has a different rule: even
     /// a home page with back history should leave the previous session intact.
     pub fn replaceable_home(&self) -> Option<Target> {
@@ -506,6 +508,41 @@ impl Browser {
             return None;
         }
         self.resolve(window.id)
+    }
+
+    /// Import a local session without replacing the live home page. Saved
+    /// IDs belong to another run. Allocate beyond even the closed tabs that
+    /// the user can still reopen, and publish the whole set or none of it.
+    pub fn resume_beside_home(&mut self, previous: &Self) -> io::Result<Vec<WindowId>> {
+        self.validate()?;
+        previous.validate()?;
+        if !self.only_home()
+            || previous.windows.is_empty()
+            || previous.windows.len() >= MAX_SESSION_WINDOWS
+        {
+            return Err(storage::invalid());
+        }
+        let mut incoming = previous.session_snapshot();
+        let mut ids = Vec::with_capacity(incoming.windows.len());
+        let mut next = self.next_id;
+        for window in &mut incoming.windows {
+            if Some(window.id) == previous.active {
+                incoming.active = Some(next);
+            }
+            window.id = next;
+            ids.push(next);
+            next += 1;
+            for tab in window.panes.iter_mut().flat_map(|p| &mut p.tabs) {
+                tab.id = next;
+                next += 1;
+            }
+        }
+        incoming.next_id = next;
+        incoming.validate()?;
+        self.next_id = next;
+        self.active = incoming.active;
+        self.windows.extend(incoming.windows);
+        Ok(ids)
     }
 
     /// Apply only completed relocations to tabs, selection and browser history.
@@ -701,7 +738,7 @@ impl Browser {
     }
     pub fn validate(&self) -> io::Result<()> {
         if self.version != 1
-            || self.windows.len() > 64
+            || self.windows.len() > MAX_SESSION_WINDOWS
             || self.next_id == 0
             || self.next_id > u64::MAX / 2
             || self.active.is_some() == self.windows.is_empty()
