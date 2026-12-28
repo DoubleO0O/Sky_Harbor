@@ -1,0 +1,68 @@
+# One local, committed source archive. No VCS or network access is required
+# inside the build guest once Cargo's locked cache is provisioned.
+pkgname=sky-harbor
+pkgver=@VERSION@.r@REVISION@.g@SHORT@
+pkgrel=1
+pkgdesc='Tabbed file manager with local labels and read-only previews for Wayland'
+arch=('x86_64')
+url='https://github.com/DoubleO0O/Sky_Harbor'
+# No project license has been selected. This build is for private evaluation.
+depends=('adwaita-icon-theme' 'bubblewrap' 'gdk-pixbuf2' 'glib2' 'glibc'
+         'glycin>=2' 'graphene' 'gtk4>=1:4.12' 'gvfs' 'hicolor-icon-theme'
+         'libgcc' 'librsvg' 'noto-fonts-cjk' 'poppler' 'udisks2' 'util-linux' 'wayland')
+makedepends=('rust' 'pkgconf' 'python')
+checkdepends=('desktop-file-utils')
+options=('!debug' '!lto')
+_commit=@COMMIT@
+source=("sky-harbor-$_commit.tar")
+sha256sums=('@SHA256@')
+
+_harbor_build_env() {
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export CARGO_NET_OFFLINE=true
+    # Preserve Cargo's precedence and keep each remap intact even in paths
+    # containing spaces. The offline cache may live outside the default home.
+    local separator=$'\x1f' flags cache=${CARGO_HOME:-$HOME/.cargo}
+    if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+        flags=$CARGO_ENCODED_RUSTFLAGS
+    else
+        local -a words=()
+        read -r -a words <<< "${RUSTFLAGS:-}"
+        local IFS=$separator
+        flags="${words[*]}"
+    fi
+    flags="${flags:+$flags$separator}--remap-path-prefix=$srcdir=/build"
+    export CARGO_ENCODED_RUSTFLAGS="$flags$separator--remap-path-prefix=$cache=/cargo"
+}
+
+# makepkg can call both phases in the same shell. Keep the encoded flags
+# local to each phase so check() reuses the compiled dependencies.
+build() (
+    set -o pipefail
+    cd "$srcdir/sky-harbor"
+    _harbor_build_env
+    cargo build --release --frozen --bin sky-harbor
+    cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu |
+        python3 -B packaging/arch/dependencies.py > "$srcdir/cargo-dependencies.tsv"
+    printf '%s\n' "$_commit" > "$srcdir/source-commit"
+)
+
+check() (
+    cd "$srcdir/sky-harbor"
+    _harbor_build_env
+    desktop-file-validate packaging/arch/io.github.DoubleO0O.SkyHarbor.desktop
+    cargo test --release --frozen
+)
+
+package() {
+    cd "$srcdir/sky-harbor"
+    local app=io.github.DoubleO0O.SkyHarbor
+    local doc="$pkgdir/usr/share/doc/$pkgname"
+    install -Dm755 "$srcdir/target/release/sky-harbor" "$pkgdir/usr/bin/sky-harbor"
+    install -Dm644 "packaging/arch/$app.desktop" "$pkgdir/usr/share/applications/$app.desktop"
+    install -Dm644 "assets/$app.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$app.svg"
+    install -Dm644 packaging/arch/org.freedesktop.FileManager1.service "$doc/examples/org.freedesktop.FileManager1.service"
+    install -Dm644 "$srcdir/cargo-dependencies.tsv" "$doc/cargo-dependencies.tsv"
+    install -Dm644 "$srcdir/source-commit" "$doc/source-commit"
+    install -Dm644 -t "$doc" docs/{arch,file-safety,file-manager,usage}.md
+}
