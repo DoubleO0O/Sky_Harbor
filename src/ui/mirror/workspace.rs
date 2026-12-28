@@ -10,7 +10,7 @@ use sky_harbor::{
         Action, Capability, Error, LiveCard, Outcome, Status,
         workspace::{Changes, Restore, Snapshot},
     },
-    navigation::Place,
+    navigation::{Place, Target},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -29,10 +29,16 @@ pub(super) struct Workbench {
     operation: RefCell<Option<Rc<Control>>>,
     committing: Cell<bool>,
 }
+struct StartupPage {
+    target: Target,
+    binding: Weak<Binding>,
+    navigation: u64,
+}
+
 struct Active {
     plan: Restore,
     cancel: Rc<Control>,
-    placeholder: Option<(Id, Weak<Binding>)>,
+    placeholder: Option<StartupPage>,
     updates: DeviceUpdates,
     attaching: BTreeMap<Id, Weak<Control>>,
 }
@@ -178,25 +184,35 @@ impl Desktop {
             self.stop_workspace()
         }
     }
-    fn vacant_home(&self) -> Option<(Id, Weak<Binding>)> {
-        let browser = self.browser.borrow();
-        let [window] = browser.windows.as_slice() else {
-            return None;
-        };
-        let [pane] = window.panes.as_slice() else {
-            return None;
-        };
-        if pane.tabs.len() != 1 || pane.tab().place != Place::Home {
+    fn vacant_home(&self) -> Option<StartupPage> {
+        let target = self.browser.borrow().replaceable_home()?;
+        let ui = self.ui(target.window)?;
+        let pane = self.pane_ui(target.window, target.pane)?;
+        // An address draft and a dialog exist only in the live UI. Neither
+        // can be recovered from the saved browser after destroying the window.
+        if ui.panels.active()
+            || ui.preview.borrow().is_some()
+            || ui.closing.borrow().is_some()
+            || pane.editing_location()
+            || pane.location.text().as_str() != Place::Home.title()
+            || pane.search.is_visible()
+            || pane.holding_row()
+        {
             return None;
         }
-        self.ui(window.id)
-            .map(|ui| (window.id, Rc::downgrade(&ui.binding)))
+        Some(StartupPage {
+            target,
+            binding: Rc::downgrade(&ui.binding),
+            navigation: ui.navigation_revision(),
+        })
     }
-    fn unchanged_home(&self, candidate: &(Id, Weak<Binding>)) -> bool {
+    fn unchanged_home(&self, candidate: &StartupPage) -> bool {
         !self.queue.borrow().busy()
-            && self
-                .vacant_home()
-                .is_some_and(|(id, link)| id == candidate.0 && link.ptr_eq(&candidate.1))
+            && self.vacant_home().is_some_and(|now| {
+                now.target == candidate.target
+                    && now.binding.ptr_eq(&candidate.binding)
+                    && now.navigation == candidate.navigation
+            })
     }
     fn discard_home(&self, id: Id) {
         let ui = self.windows.borrow_mut().remove(&id);
@@ -335,7 +351,7 @@ impl Desktop {
             None
         };
         if known.is_empty() && vacant.is_none() {
-            self.alert_active("为保留当前标签页，请在只打开首页时继续工作台");
+            self.alert_active("已保留当前内容。请在只打开一个全新首页时继续工作台");
             return;
         }
         let Some(run) = self.bench().begin() else {
@@ -399,9 +415,9 @@ impl Desktop {
                 Err(e) => d.alert_active(&format!("{e}，已保留当前页面，可从菜单继续本地会话")),
                 Ok((plan, changes, updates)) => {
                     let mut placeholder = None;
-                    if let Some((id, _)) = vacant {
+                    if let Some(home) = vacant {
                         let mut shell = saved.shell(&d.browser.borrow());
-                        d.discard_home(id);
+                        d.discard_home(home.target.window);
                         if changes.open.is_empty() {
                             let home = shell.new_window(Place::Home).window;
                             d.browser.replace(shell);
@@ -443,7 +459,7 @@ impl Desktop {
             if let Some(ref point) = home
                 && self.unchanged_home(point)
             {
-                self.discard_home(point.0);
+                self.discard_home(point.target.window);
             }
         }
         let opened = changes.open.len();

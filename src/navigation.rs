@@ -485,6 +485,29 @@ impl Browser {
             && w.pane().tabs.len() == 1 && w.pane().tab().place == Place::Home)
     }
 
+    /// A workspace may discard a startup page only if doing so loses no
+    /// navigation state. The session checkpoint has a different rule: even
+    /// a home page with back history should leave the previous session intact.
+    pub fn replaceable_home(&self) -> Option<Target> {
+        if !self.only_home() {
+            return None;
+        }
+        let window = &self.windows[0];
+        let pane = window.pane();
+        let tab = pane.tab();
+        if !pane.closed.is_empty()
+            || tab.can_back()
+            || tab.can_forward()
+            || tab.view != View::default()
+            || tab.show_hidden
+            || !tab.query.is_empty()
+            || !tab.selected.is_empty()
+        {
+            return None;
+        }
+        self.resolve(window.id)
+    }
+
     /// Apply only completed relocations to tabs, selection and browser history.
     /// Match complete path components and preserve descriptions of offline volumes.
     pub fn moved(&mut self, changes: &BTreeMap<PathBuf, PathBuf>, folder: impl Fn(&Path) -> Place) {

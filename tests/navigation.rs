@@ -632,6 +632,67 @@ fn login_snapshot_copies_only_persisted_fields_and_keeps_volume_identity() {
 }
 
 #[test]
+fn a_workspace_may_replace_only_a_fresh_home_tab() {
+    let mut browser = Browser::default();
+    assert_eq!(browser.replaceable_home(), None);
+    let home = browser.new_window(Place::Home);
+    assert_eq!(browser.replaceable_home(), Some(home));
+
+    browser.tab_mut(home).unwrap().view = View::Icons;
+    assert_eq!(browser.replaceable_home(), None);
+    browser.tab_mut(home).unwrap().view = View::List;
+    browser.tab_mut(home).unwrap().show_hidden = true;
+    assert_eq!(browser.replaceable_home(), None);
+    browser.tab_mut(home).unwrap().show_hidden = false;
+    assert_eq!(browser.replaceable_home(), Some(home));
+
+    let tab = browser.tab_mut(home).unwrap();
+    tab.query.push_str("project");
+    assert_eq!(browser.replaceable_home(), None);
+    let tab = browser.tab_mut(home).unwrap();
+    tab.query.clear();
+    tab.selected.insert("/draft".into(), sample_selection());
+    assert_eq!(browser.replaceable_home(), None);
+    browser.tab_mut(home).unwrap().selected.clear();
+    assert_eq!(browser.replaceable_home(), Some(home));
+
+    browser.toggle_split(home.window).unwrap();
+    assert_eq!(browser.replaceable_home(), None);
+    browser.toggle_split(home.window).unwrap();
+    assert_eq!(browser.replaceable_home(), None);
+}
+
+#[test]
+fn returning_home_keeps_both_directions_of_navigation_available() {
+    let mut browser = Browser::default();
+    let home = browser.new_window(Place::Home);
+    browser.tab_mut(home).unwrap().visit(Place::Trash);
+    assert_eq!(browser.replaceable_home(), None);
+    assert!(browser.tab_mut(home).unwrap().go_back());
+    assert!(browser.only_home());
+    assert_eq!(browser.replaceable_home(), None);
+    assert!(browser.tab_mut(home).unwrap().go_forward());
+    browser.tab_mut(home).unwrap().visit(Place::Home);
+    assert!(browser.only_home());
+    assert_eq!(browser.replaceable_home(), None);
+    assert!(browser.tab_mut(home).unwrap().go_back());
+    assert_eq!(browser.tab_mut(home).unwrap().place, Place::Trash);
+}
+
+#[test]
+fn a_home_page_with_a_reopenable_tab_is_not_disposable() {
+    let mut browser = Browser::default();
+    let home = browser.new_window(Place::Home);
+    let extra = browser.new_tab(home.window, Place::Home).unwrap();
+    let window = browser.window_mut(home.window).unwrap();
+    assert_eq!(window.close_tab(0, extra.tab), CloseTab::Closed);
+    assert!(browser.only_home());
+    assert_eq!(browser.replaceable_home(), None);
+    assert!(browser.window_mut(home.window).unwrap().pane_mut().reopen());
+    assert_eq!(browser.resolve(home.window), Some(extra));
+}
+
+#[test]
 fn a_home_tab_with_other_pages_is_not_an_empty_start_page() {
     let mut b = Browser::default();
     let first = b.new_window(Place::Home);

@@ -113,6 +113,10 @@ impl PendingOpen {
 }
 
 impl WindowUi {
+    pub(super) fn navigation_revision(&self) -> u64 {
+        self.navigation.get()
+    }
+
     fn advance_navigation(&self) -> u64 {
         let next = self.navigation.get().wrapping_add(1);
         self.navigation.set(next);
